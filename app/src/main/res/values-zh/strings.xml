@@ -589,6 +589,14 @@
     <string name="editor_sandbox_run_ok">沙箱脚本执行完成</string>
     <string name="editor_sandbox_run_fail">沙箱执行失败：%1$s</string>
     <string name="editor_sandbox_reset_ok">沙箱运行时已重置</string>
+    <string name="editor_sandbox_terminal">沙箱终端</string>
+    <string name="editor_sandbox_run_current">运行当前文件 (%1$s)</string>
+    <string name="editor_sandbox_run_entry">运行项目入口 (%1$s)</string>
+    <string name="editor_sandbox_rerun">重新运行</string>
+    <string name="editor_sandbox_copy">复制输出</string>
+    <string name="editor_sandbox_copied">已复制终端输出</string>
+    <string name="editor_sandbox_empty_term">暂无输出，点击运行或在下方输入 Lua（内置：clear() / reset() / rerun() / exit()）。</string>
+    <string name="editor_sandbox_hint_inline">输入 Lua 代码…</string>
     <string name="settings_plugins_title">原生插件</string>
     <string name="settings_plugins_summary">已安装 %1$d 个 · ABI v1（Emu / Ebpf / Trace）</string>
     <string name="settings_plugins_dialog_title">原生插件管理（ABI v1）</string>

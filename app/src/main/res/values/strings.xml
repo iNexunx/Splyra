@@ -589,6 +589,14 @@
     <string name="editor_sandbox_run_ok">Sandbox script finished</string>
     <string name="editor_sandbox_run_fail">Sandbox error: %1$s</string>
     <string name="editor_sandbox_reset_ok">Sandbox runtime reset</string>
+    <string name="editor_sandbox_terminal">Sandbox Terminal</string>
+    <string name="editor_sandbox_run_current">Run current file (%1$s)</string>
+    <string name="editor_sandbox_run_entry">Run project entry (%1$s)</string>
+    <string name="editor_sandbox_rerun">Re-run</string>
+    <string name="editor_sandbox_copy">Copy output</string>
+    <string name="editor_sandbox_copied">Output copied</string>
+    <string name="editor_sandbox_empty_term">Tap ▶ to run or type Lua below (clear(), reset(), rerun(), exit()).</string>
+    <string name="editor_sandbox_hint_inline">lua…</string>
     <string name="settings_plugins_title">Native Plugins</string>
     <string name="settings_plugins_summary">%1$d installed · ABI v1 (Emu / Ebpf / Trace)</string>
     <string name="settings_plugins_dialog_title">Native Plugins (ABI v1)</string>

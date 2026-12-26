@@ -27,6 +27,9 @@ data class SandboxConsoleState(
     val running: Boolean = false,
     val lines: List<SandboxLogLine> = emptyList(),
     val lastError: String = "",
+    val lastTarget: String = "",
+    val lastDurationMs: Long? = null,
+    val lastRunOk: Boolean? = null,
 )
 
 data class SandboxEvalResult(
@@ -68,11 +71,21 @@ object HostSandboxRunner {
     @Volatile
     private var activeProxySession: KpmProxySession? = null
 
-    private fun appendSyntheticLine(level: String, tag: String, msg: String) {
+    private fun appendSyntheticLine(level: String, tag: String, msg: String): Long {
         val nextSeq = localSyntheticSeq--
         _state.update { cur ->
             val combined = (cur.lines + SandboxLogLine(nextSeq, level, tag, msg)).takeLast(MAX_CONSOLE_LINES)
             cur.copy(lines = combined)
+        }
+        return nextSeq
+    }
+
+    private fun updateSyntheticLine(seq: Long, level: String? = null, msg: String) {
+        _state.update { cur ->
+            val updated = cur.lines.map { line ->
+                if (line.seq == seq) line.copy(level = level ?: line.level, msg = msg) else line
+            }
+            cur.copy(lines = updated)
         }
     }
 
@@ -373,14 +386,38 @@ object HostSandboxRunner {
         }
     }
 
-    suspend fun runProject(context: Context, project: SplyraProject): Boolean {
-        _state.update { it.copy(running = true, lastError = "") }
+    suspend fun runProject(
+        context: Context,
+        project: SplyraProject,
+        entryOverride: String? = null,
+    ): Boolean {
+        val effectiveEntry = entryOverride
+            ?.trim()
+            ?.trimStart('/')
+            ?.replace('\\', '/')
+            ?.takeIf { it.isNotEmpty() }
+            ?: project.entry
+        val startedMs = android.os.SystemClock.elapsedRealtime()
+        val runLineSeq = appendSyntheticLine("I", "RUN", "$effectiveEntry …")
+        _state.update {
+            it.copy(
+                running = true,
+                lastError = "",
+                lastTarget = effectiveEntry,
+                lastDurationMs = null,
+                lastRunOk = null,
+            )
+        }
         return withContext(sandboxDispatcher) {
             try {
                 check(PluginManager.ensureSandboxReady(context)) { "Failed to initialize Host Sandbox" }
                 tryEnsureSelfKpmTokenLocked(context)
 
-                val packed = ProjectRepository.packProjectForSandbox(context, project).getOrThrow()
+                val packed = ProjectRepository.packProjectForSandbox(
+                    context = context,
+                    project = project,
+                    entryOverride = effectiveEntry,
+                ).getOrThrow()
                 drainRingLogsLocked()
 
                 val rawRes = HostSandboxNative.nativeRunSandboxBundle(
@@ -388,20 +425,45 @@ object HostSandboxRunner {
                     packed.resBytes,
                     packed.entryName,
                 )
-                drainRingLogsLocked()
+                val emitted = drainRingLogsLocked()
 
+                val elapsedMs = (android.os.SystemClock.elapsedRealtime() - startedMs).coerceAtLeast(0L)
                 val obj = runCatching { JSONObject(rawRes) }.getOrNull()
                 val ok = obj?.optBoolean("ok", false) ?: false
                 val errMsg = obj?.optString("error", "").orEmpty()
-                if (!ok && errMsg.isNotEmpty()) {
-                    appendSyntheticLine("E", "Sandbox", errMsg)
-                    _state.update { it.copy(lastError = errMsg) }
+                if (ok) {
+                    updateSyntheticLine(runLineSeq, level = "I", msg = "$effectiveEntry · ${elapsedMs}ms")
+                } else {
+                    updateSyntheticLine(runLineSeq, level = "E", msg = "$effectiveEntry · ${elapsedMs}ms · err")
+                    val alreadyLogged = errMsg.isNotEmpty() && emitted.any {
+                        it.level == "E" && it.msg.contains(errMsg)
+                    }
+                    if (errMsg.isNotEmpty() && !alreadyLogged) {
+                        appendSyntheticLine("E", "Sandbox", errMsg)
+                    }
+                }
+                _state.update {
+                    it.copy(
+                        lastError = if (ok) "" else errMsg,
+                        lastTarget = effectiveEntry,
+                        lastDurationMs = elapsedMs,
+                        lastRunOk = ok,
+                    )
                 }
                 ok
             } catch (t: Throwable) {
+                val elapsedMs = (android.os.SystemClock.elapsedRealtime() - startedMs).coerceAtLeast(0L)
                 val msg = t.message ?: t.javaClass.simpleName
+                updateSyntheticLine(runLineSeq, level = "E", msg = "$effectiveEntry · ${elapsedMs}ms · err")
                 appendSyntheticLine("E", "Sandbox", msg)
-                _state.update { it.copy(lastError = msg) }
+                _state.update {
+                    it.copy(
+                        lastError = msg,
+                        lastTarget = effectiveEntry,
+                        lastDurationMs = elapsedMs,
+                        lastRunOk = false,
+                    )
+                }
                 false
             } finally {
                 _state.update { it.copy(running = false) }
@@ -452,7 +514,7 @@ object HostSandboxRunner {
             if (PluginManager.ensureSandboxReady(context)) {
                 HostSandboxNative.nativeResetSandbox()
                 drainRingLogsLocked()
-                appendSyntheticLine("I", "Sandbox", "Soft reset complete")
+                appendSyntheticLine("I", "Sandbox", "sandbox reset")
             }
         }
     }
@@ -470,7 +532,14 @@ object HostSandboxRunner {
             if (HostSandboxNative.ensureLoaded()) {
                 HostSandboxNative.nativeClearSandboxLogs()
             }
-            _state.update { it.copy(lines = emptyList(), lastError = "") }
+            _state.update {
+                it.copy(
+                    lines = emptyList(),
+                    lastError = "",
+                    lastDurationMs = null,
+                    lastRunOk = null,
+                )
+            }
         }
     }
 }

@@ -212,6 +212,69 @@ object SplyraEditorIcons {
             }
         }.build()
     }
+
+    val Terminal: ImageVector by lazy {
+        ImageVector.Builder(
+            name = "SplyraTerminal",
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f,
+        ).apply {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2.0f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                // Prompt chevron '>'
+                moveTo(5f, 8f)
+                lineTo(10f, 12.5f)
+                lineTo(5f, 17f)
+                // Cursor underscore '_'
+                moveTo(12f, 17f)
+                lineTo(19f, 17f)
+            }
+        }.build()
+    }
+
+    val Copy: ImageVector by lazy {
+        ImageVector.Builder(
+            name = "SplyraCopy",
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f,
+        ).apply {
+            // Front rectangle
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(9f, 9f)
+                lineTo(18f, 9f)
+                arcTo(2f, 2f, 0f, isMoreThanHalf = false, isPositiveArc = true, 20f, 11f)
+                lineTo(20f, 19f)
+                arcTo(2f, 2f, 0f, isMoreThanHalf = false, isPositiveArc = true, 18f, 21f)
+                lineTo(9f, 21f)
+                arcTo(2f, 2f, 0f, isMoreThanHalf = false, isPositiveArc = true, 7f, 19f)
+                lineTo(7f, 11f)
+                arcTo(2f, 2f, 0f, isMoreThanHalf = false, isPositiveArc = true, 9f, 9f)
+                close()
+                // Back bracket
+                moveTo(5f, 15f)
+                lineTo(4f, 15f)
+                arcTo(2f, 2f, 0f, isMoreThanHalf = false, isPositiveArc = true, 2f, 13f)
+                lineTo(2f, 5f)
+                arcTo(2f, 2f, 0f, isMoreThanHalf = false, isPositiveArc = true, 4f, 3f)
+                lineTo(13f, 3f)
+                arcTo(2f, 2f, 0f, isMoreThanHalf = false, isPositiveArc = true, 15f, 5f)
+                lineTo(15f, 6f)
+            }
+        }.build()
+    }
 }
 
 private val LuaIcon: ImageVector by lazy {

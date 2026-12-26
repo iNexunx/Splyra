@@ -496,9 +496,25 @@ object ProjectRepository {
         val entryName: String,
     )
 
-    fun packProjectForSandbox(context: Context, project: SplyraProject): Result<SandboxPackedBundle> = runCatching {
+    fun packProjectForSandbox(
+        context: Context,
+        project: SplyraProject,
+        entryOverride: String? = null,
+    ): Result<SandboxPackedBundle> = runCatching {
         val refreshed = findProject(context, project.id) ?: project
-        val (codeEntries, resEntries) = collectRuntimeBundles(refreshed.dir)
+        val (rawCodeEntries, resEntries) = collectRuntimeBundles(refreshed.dir)
+        val codeEntries = rawCodeEntries.toMutableList()
+        val normalizedOverride = entryOverride
+            ?.trim()
+            ?.trimStart('/')
+            ?.replace('\\', '/')
+            ?.takeIf { it.isNotEmpty() }
+        if (normalizedOverride != null && codeEntries.none { it.first == normalizedOverride }) {
+            val overrideFile = File(refreshed.dir, normalizedOverride)
+            if (overrideFile.isFile) {
+                codeEntries.add(normalizedOverride to overrideFile.readBytes())
+            }
+        }
         require(codeEntries.any { (name, _) -> name.endsWith(".lua") || name.endsWith(".luac") }) {
             context.getString(R.string.push_no_scripts)
         }
@@ -507,7 +523,7 @@ object ProjectRepository {
         SandboxPackedBundle(
             codeBytes = codeBytes,
             resBytes = resBytes,
-            entryName = refreshed.entry,
+            entryName = normalizedOverride ?: refreshed.entry,
         )
     }
 
