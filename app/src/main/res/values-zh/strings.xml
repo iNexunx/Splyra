@@ -434,7 +434,18 @@
     <string name="menu_enabled">已启用</string>
     <string name="about_back">返回设置</string>
     <string name="about_title">关于</string>
-    <string name="about_exit_overclock">退出超频</string>
+    <string name="about_egg_unlocked_toast">解锁成就：Self-Hooked</string>
+    <string name="about_egg_recheck_locked">尚未解锁（当前 ret = %1$s）</string>
+    <string name="about_egg_symbol_copied">已复制符号名：%1$s</string>
+    <string name="about_egg_reset_done">已重置挑战状态</string>
+    <string name="about_egg_challenge_title">NATIVE CHALLENGE</string>
+    <string name="about_egg_recheck">Check</string>
+    <string name="about_egg_copy_symbol">Copy</string>
+    <string name="about_egg_info">Info</string>
+    <string name="about_egg_reset">Reset</string>
+    <string name="about_medal_fullscreen_close">关闭全屏预览</string>
+    <string name="about_terminal_hint">help() / 1 + 1</string>
+    <string name="about_terminal_copied">已复制 neofetch</string>
     <string name="about_row_version">版本</string>
     <string name="about_version_copied">已复制版本与设备环境信息</string>
     <string name="about_row_native">原生引擎</string>

@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const jni = @import("head/jni.zig");
 const lua = @import("head/luajit.zig");
 const lsp = @import("head/lsposed.zig");
@@ -29,6 +30,7 @@ const memory_lib = @import("lua_api/memory_lib.zig");
 const repl_server = @import("repl/server.zig");
 const memory = @import("memory/mod.zig");
 const sync = @import("core/sync.zig");
+const arm64_disasm = @import("core/arm64_disasm.zig");
 
 const TAG: [*:0]const u8 = "Splyra";
 const FLAG_ENABLE_REPL: jni.jint = 1;
@@ -844,6 +846,7 @@ fn initSandboxLocked(plugin_dir: []const u8, native_lib_dir: []const u8) ?*lua.l
     builtins.register(L);
     log_lib.register(L);
     sys_lib.register(L);
+    native_lib.register(L);
     memory_lib.initPtrMetatable(L);
     json_lib.register(L);
     crypto_lib.register(L);
@@ -1180,6 +1183,132 @@ fn hostSandboxNativeCheckLuaSyntax(
     return j_arr;
 }
 
+// ==================== 3.7 关于页真实 Native 彩蛋门函数 ====================
+var g_about_gate_seed: u32 = 0x53504C59; // "SPLY"
+var g_about_gate_salt: u32 = 0x41424F55; // "ABOU"
+var g_about_gate_target: u32 = 0x1337C0DE;
+
+/// 真实导出的关于页彩蛋门函数（保持 >= 24 字节，确保 Dobby 16 字节 inline hook / attach / patch 稳定命中）
+export fn splyra_about_medal_gate() callconv(.c) i32 {
+    const seed_ptr: *const volatile u32 = &g_about_gate_seed;
+    const salt_ptr: *const volatile u32 = &g_about_gate_salt;
+    const target_ptr: *const volatile u32 = &g_about_gate_target;
+    const a = seed_ptr.*;
+    const b = salt_ptr.*;
+    const mixed = (a ^ b) +% 0x2026;
+    const expected = target_ptr.*;
+    if (mixed == expected) return 1;
+    return 0;
+}
+
+fn hostSandboxNativeProbeAboutGate(
+    env: [*c]jni.JNIEnv,
+    cls: jni.jclass,
+) callconv(.c) jni.jstring {
+    _ = cls;
+    const a = std.heap.page_allocator;
+
+    // 通过 volatile 函数指针间接调用，防止 LLVM 把门函数内联进本 JNI 函数
+    var gate_fn: *const fn () callconv(.c) i32 = &splyra_about_medal_gate;
+    const gate_ptr: *const volatile *const fn () callconv(.c) i32 = &gate_fn;
+    const ret_val = gate_ptr.*();
+
+    const addr: usize = @intFromPtr(&splyra_about_medal_gate);
+    var dl_info: bionic.DlInfo = .{};
+    var module_name: []const u8 = "libsplyra.so";
+    var offset: usize = 0;
+    if (bionic.dladdr(@ptrFromInt(addr), &dl_info) != 0) {
+        if (dl_info.dli_fname) |fname_ptr| {
+            const full = std.mem.span(fname_ptr);
+            if (std.mem.lastIndexOfScalar(u8, full, '/')) |slash| {
+                if (slash + 1 < full.len) module_name = full[slash + 1 ..];
+            } else if (full.len > 0) {
+                module_name = full;
+            }
+        }
+        if (dl_info.dli_fbase) |fbase| {
+            const base = @intFromPtr(fbase);
+            if (addr >= base) offset = addr - base;
+        }
+    }
+
+    const abi_name: []const u8 = switch (builtin.cpu.arch) {
+        .aarch64 => "arm64-v8a",
+        .arm => "armeabi-v7a",
+        .x86_64 => "x86_64",
+        .x86 => "x86",
+        else => "unknown",
+    };
+
+    const code_ptr: [*]const u8 = @ptrFromInt(addr);
+    var raw_bytes: [24]u8 = undefined;
+    @memcpy(&raw_bytes, code_ptr[0..24]);
+
+    var bytes_buf: [80]u8 = undefined;
+    var bytes_len: usize = 0;
+    for (raw_bytes, 0..) |b, idx| {
+        const piece = if (idx == 0)
+            std.fmt.bufPrint(bytes_buf[bytes_len..], "{x:0>2}", .{b}) catch break
+        else
+            std.fmt.bufPrint(bytes_buf[bytes_len..], " {x:0>2}", .{b}) catch break;
+        bytes_len += piece.len;
+    }
+
+    var addr_buf: [32]u8 = undefined;
+    const addr_str = std.fmt.bufPrint(&addr_buf, "0x{x}", .{addr}) catch "0x0";
+    var off_buf: [32]u8 = undefined;
+    const off_str = std.fmt.bufPrint(&off_buf, "0x{x}", .{offset}) catch "0x0";
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+
+    var num_buf: [32]u8 = undefined;
+    const ret_str = std.fmt.bufPrint(&num_buf, "{d}", .{ret_val}) catch "0";
+    out.appendSlice(a, "{\"ret\":") catch return null;
+    out.appendSlice(a, ret_str) catch return null;
+    out.appendSlice(a, if (ret_val != 0) ",\"unlocked\":true" else ",\"unlocked\":false") catch return null;
+    out.appendSlice(a, ",\"symbol\":\"splyra_about_medal_gate\",\"module\":") catch return null;
+    appendJsonEscaped(&out, a, module_name) catch return null;
+    out.appendSlice(a, ",\"addr\":") catch return null;
+    appendJsonEscaped(&out, a, addr_str) catch return null;
+    out.appendSlice(a, ",\"offset\":") catch return null;
+    appendJsonEscaped(&out, a, off_str) catch return null;
+    out.appendSlice(a, ",\"abi\":") catch return null;
+    appendJsonEscaped(&out, a, abi_name) catch return null;
+    out.appendSlice(a, ",\"bytes\":") catch return null;
+    appendJsonEscaped(&out, a, bytes_buf[0..bytes_len]) catch return null;
+    out.appendSlice(a, ",\"disasm\":[") catch return null;
+
+    var insn_idx: usize = 0;
+    while (insn_idx < 6) : (insn_idx += 1) {
+        if (insn_idx > 0) out.append(a, ',') catch return null;
+        const b0 = raw_bytes[insn_idx * 4];
+        const b1 = raw_bytes[insn_idx * 4 + 1];
+        const b2 = raw_bytes[insn_idx * 4 + 2];
+        const b3 = raw_bytes[insn_idx * 4 + 3];
+        var line_buf: [192]u8 = undefined;
+        const line = if (builtin.cpu.arch == .aarch64) blk: {
+            const raw_insn = std.mem.readInt(u32, raw_bytes[insn_idx * 4 ..][0..4], .little);
+            const dec = arm64_disasm.decode(@as(u64, addr) + insn_idx * 4, raw_insn);
+            var txt_buf: [128]u8 = undefined;
+            const txt = dec.formatText(&txt_buf);
+            break :blk std.fmt.bufPrint(
+                &line_buf,
+                "0x{x:0>4}:  {x:0>2} {x:0>2} {x:0>2} {x:0>2}   {s}",
+                .{ insn_idx * 4, b0, b1, b2, b3, txt },
+            ) catch "";
+        } else std.fmt.bufPrint(
+            &line_buf,
+            "0x{x:0>4}:  {x:0>2} {x:0>2} {x:0>2} {x:0>2}",
+            .{ insn_idx * 4, b0, b1, b2, b3 },
+        ) catch "";
+        appendJsonEscaped(&out, a, line) catch return null;
+    }
+
+    out.appendSlice(a, "]}") catch return null;
+    return newOwnedJsonJString(env, out.items);
+}
+
 // ==================== 4. JNI 动态注册入口 (JNI_OnLoad) ====================
 const splyra_module_methods = [_]jni.JNINativeMethod{
     .{
@@ -1383,6 +1512,11 @@ const host_sandbox_methods = [_]jni.JNINativeMethod{
         .name = "nativeCheckLuaSyntax",
         .signature = "([B)[B",
         .fnPtr = @ptrCast(@constCast(&hostSandboxNativeCheckLuaSyntax)),
+    },
+    .{
+        .name = "nativeProbeAboutGate",
+        .signature = "()Ljava/lang/String;",
+        .fnPtr = @ptrCast(@constCast(&hostSandboxNativeProbeAboutGate)),
     },
 };
 

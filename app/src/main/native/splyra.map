@@ -2,6 +2,7 @@
     global:
         JNI_OnLoad;
         native_init;
+        splyra_about_medal_gate;
     local:
         *;
 };

@@ -46,4 +46,7 @@ object HostSandboxNative {
 
     @JvmStatic
     external fun nativeCheckLuaSyntax(codeUtf8: ByteArray): ByteArray?
+
+    @JvmStatic
+    external fun nativeProbeAboutGate(): String
 }

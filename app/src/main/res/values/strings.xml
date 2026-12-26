@@ -434,7 +434,18 @@
     <string name="menu_enabled">Enabled</string>
     <string name="about_back">Back to settings</string>
     <string name="about_title">About</string>
-    <string name="about_exit_overclock">Exit overclock</string>
+    <string name="about_egg_unlocked_toast">Achievement unlocked: Self-Hooked</string>
+    <string name="about_egg_recheck_locked">Still locked (ret = %1$s)</string>
+    <string name="about_egg_symbol_copied">Symbol name copied: %1$s</string>
+    <string name="about_egg_reset_done">Challenge reset</string>
+    <string name="about_egg_challenge_title">NATIVE CHALLENGE</string>
+    <string name="about_egg_recheck">Check</string>
+    <string name="about_egg_copy_symbol">Copy</string>
+    <string name="about_egg_info">Info</string>
+    <string name="about_egg_reset">Reset</string>
+    <string name="about_medal_fullscreen_close">Close fullscreen preview</string>
+    <string name="about_terminal_hint">help() / 1 + 1</string>
+    <string name="about_terminal_copied">neofetch copied</string>
     <string name="about_row_version">Version</string>
     <string name="about_version_copied">Version and device environment copied</string>
     <string name="about_row_native">Native engine</string>
