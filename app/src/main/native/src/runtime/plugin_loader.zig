@@ -10,6 +10,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const lua = @import("../head/luajit.zig");
 const bionic = @import("../head/bionic.zig");
+const jni = @import("../head/jni.zig");
 const log = @import("../libs/log.zig");
 const sync = @import("../core/sync.zig");
 const lua_engine = @import("lua_engine.zig");
@@ -1282,6 +1283,384 @@ fn scanDirForPlugins(L: ?*lua.lua_State, preload_idx: c_int, dir_path: []const u
     }
 }
 
+// ==================== Host Helper JNI 桥接（exports.helpers） ====================
+
+var g_helper_bridge_lock: sync.SpinLock = .{};
+var g_helper_vm: [*c]jni.JavaVM = null;
+var g_helper_cls: jni.jclass = null;
+var g_mid_helper_start: jni.jmethodID = null;
+var g_mid_helper_stop: jni.jmethodID = null;
+var g_mid_helper_list: jni.jmethodID = null;
+var g_mid_helper_exec: jni.jmethodID = null;
+
+fn clearHelperJniException(env: [*c]jni.JNIEnv) void {
+    if (env.*.*.ExceptionCheck) |exc_check| {
+        if (exc_check(env) != 0) {
+            if (env.*.*.ExceptionClear) |exc_clear| exc_clear(env);
+        }
+    }
+}
+
+pub fn initHostHelperBridge(vm: [*c]jni.JavaVM, env: [*c]jni.JNIEnv, is_host_app: bool) void {
+    if (vm == null or env == null or !is_host_app) return;
+    const find_class = env.*.*.FindClass orelse return;
+    const new_global_ref = env.*.*.NewGlobalRef orelse return;
+    const get_static_method = env.*.*.GetStaticMethodID orelse return;
+
+    const local_cls = find_class(env, "com/kulipai/splyra/runtime/PluginHelperManager");
+    if (local_cls == null) {
+        clearHelperJniException(env);
+        return;
+    }
+    defer if (env.*.*.DeleteLocalRef) |del_ref| del_ref(env, local_cls);
+
+    const mid_start = get_static_method(
+        env,
+        local_cls,
+        "nativeBridgeStartHelper",
+        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+    );
+    const mid_stop = get_static_method(
+        env,
+        local_cls,
+        "nativeBridgeStopHelper",
+        "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+    );
+    const mid_list = get_static_method(
+        env,
+        local_cls,
+        "nativeBridgeListHelpers",
+        "()Ljava/lang/String;",
+    );
+    const mid_exec = get_static_method(
+        env,
+        local_cls,
+        "nativeBridgeExecHelper",
+        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)Ljava/lang/String;",
+    );
+    if (mid_start == null or mid_stop == null or mid_list == null or mid_exec == null) {
+        clearHelperJniException(env);
+        return;
+    }
+
+    const global_cls = new_global_ref(env, local_cls);
+    if (global_cls == null) {
+        clearHelperJniException(env);
+        return;
+    }
+
+    g_helper_bridge_lock.lock();
+    const old_cls = g_helper_cls;
+    g_helper_vm = vm;
+    g_helper_cls = global_cls;
+    g_mid_helper_start = mid_start;
+    g_mid_helper_stop = mid_stop;
+    g_mid_helper_list = mid_list;
+    g_mid_helper_exec = mid_exec;
+    g_helper_bridge_lock.unlock();
+
+    if (old_cls != null) {
+        if (env.*.*.DeleteGlobalRef) |del_gref| del_gref(env, old_cls);
+    }
+}
+
+fn acquireHelperBridgeEnv(vm: [*c]jni.JavaVM) ?[*c]jni.JNIEnv {
+    if (vm == null) return null;
+    const get_env = vm.*.*.GetEnv orelse return null;
+    var raw_env: ?*anyopaque = null;
+    if (get_env(vm, &raw_env, jni.JNI_VERSION_1_6) == jni.JNI_OK and raw_env != null) {
+        return @as([*c]jni.JNIEnv, @ptrCast(@alignCast(raw_env.?)));
+    }
+    const attach = vm.*.*.AttachCurrentThreadAsDaemon orelse return null;
+    var attached: [*c]jni.JNIEnv = null;
+    if (attach(vm, &attached, null) == jni.JNI_OK and attached != null) {
+        return attached;
+    }
+    return null;
+}
+
+fn copyJStringOwned(env: [*c]jni.JNIEnv, jstr: jni.jstring) ?[]u8 {
+    if (jstr == null) return null;
+    defer if (env.*.*.DeleteLocalRef) |del_ref| del_ref(env, jstr);
+    const get_chars = env.*.*.GetStringUTFChars orelse return null;
+    const rel_chars = env.*.*.ReleaseStringUTFChars orelse return null;
+    const c_ptr = get_chars(env, jstr, null) orelse return null;
+    defer rel_chars(env, jstr, c_ptr);
+    const slice = std.mem.span(@as([*:0]const u8, @ptrCast(c_ptr)));
+    return alloc.dupe(u8, slice) catch null;
+}
+
+fn buildArgsJsonFromLua(L: ?*lua.lua_State, idx: c_int) []u8 {
+    if (lua.lua_gettop(L) < idx or !lua.lua_istable(L, idx)) {
+        return alloc.dupe(u8, "[]") catch &.{};
+    }
+    var out: std.ArrayList(u8) = .empty;
+    out.append(alloc, '[') catch return out.toOwnedSlice(alloc) catch &.{};
+    const n: c_int = @intCast(lua.lua_objlen(L, idx));
+    var first = true;
+    var i: c_int = 1;
+    while (i <= n) : (i += 1) {
+        lua.lua_rawgeti(L, idx, i);
+        var slen: usize = 0;
+        const sptr = lua.lua_tolstring(L, -1, &slen);
+        if (sptr != null) {
+            if (!first) out.append(alloc, ',') catch {};
+            first = false;
+            writeJsonString(&out, alloc, sptr[0..slen]) catch {};
+        }
+        lua.lua_pop(L, 1);
+    }
+    out.append(alloc, ']') catch {};
+    return out.toOwnedSlice(alloc) catch &.{};
+}
+
+fn pushJsonValueToLua(L: ?*lua.lua_State, val: std.json.Value) void {
+    switch (val) {
+        .null => lua.lua_pushnil(L),
+        .bool => |b| lua.lua_pushboolean(L, if (b) 1 else 0),
+        .integer => |n| lua.lua_pushinteger(L, @intCast(n)),
+        .float => |f| lua.lua_pushnumber(L, f),
+        .number_string => |s| lua.lua_pushlstring(L, s.ptr, s.len),
+        .string => |s| lua.lua_pushlstring(L, s.ptr, s.len),
+        .array => |arr| {
+            lua.lua_createtable(L, @intCast(arr.items.len), 0);
+            const t = lua.lua_gettop(L);
+            for (arr.items, 0..) |item, i| {
+                pushJsonValueToLua(L, item);
+                lua.lua_rawseti(L, t, @intCast(i + 1));
+            }
+        },
+        .object => |obj| {
+            lua.lua_createtable(L, 0, @intCast(obj.count()));
+            const t = lua.lua_gettop(L);
+            var it = obj.iterator();
+            while (it.next()) |entry| {
+                lua.lua_pushlstring(L, entry.key_ptr.ptr, entry.key_ptr.len);
+                pushJsonValueToLua(L, entry.value_ptr.*);
+                lua.lua_rawset(L, t);
+            }
+        },
+    }
+}
+
+fn callHelperBridgeStartStopExec(
+    kind: enum { start, stop, exec },
+    plugin_id: []const u8,
+    helper_id: []const u8,
+    args_json: []const u8,
+    timeout_ms: i32,
+) ?[]u8 {
+    g_helper_bridge_lock.lock();
+    const vm = g_helper_vm;
+    const cls = g_helper_cls;
+    const mid = switch (kind) {
+        .start => g_mid_helper_start,
+        .stop => g_mid_helper_stop,
+        .exec => g_mid_helper_exec,
+    };
+    g_helper_bridge_lock.unlock();
+    if (vm == null or cls == null or mid == null) return null;
+
+    const env = acquireHelperBridgeEnv(vm) orelse return null;
+    const new_str = env.*.*.NewStringUTF orelse return null;
+    const call_static = env.*.*.CallStaticObjectMethodA orelse return null;
+
+    const pid_z = alloc.dupeSentinel(u8, plugin_id, 0) catch return null;
+    defer alloc.free(pid_z);
+    const hid_z = alloc.dupeSentinel(u8, helper_id, 0) catch return null;
+    defer alloc.free(hid_z);
+    const jpid = new_str(env, pid_z.ptr);
+    const jhid = new_str(env, hid_z.ptr);
+    if (jpid == null or jhid == null) {
+        clearHelperJniException(env);
+        return null;
+    }
+    defer {
+        if (env.*.*.DeleteLocalRef) |del_ref| {
+            del_ref(env, jpid);
+            del_ref(env, jhid);
+        }
+    }
+
+    var jargs: jni.jstring = null;
+    if (kind != .stop) {
+        const args_z = alloc.dupeSentinel(u8, args_json, 0) catch return null;
+        defer alloc.free(args_z);
+        jargs = new_str(env, args_z.ptr);
+        if (jargs == null) {
+            clearHelperJniException(env);
+            return null;
+        }
+    }
+    defer if (jargs != null) {
+        if (env.*.*.DeleteLocalRef) |del_ref| del_ref(env, jargs);
+    };
+
+    var jvals: [4]jni.jvalue = undefined;
+    jvals[0] = .{ .l = jpid };
+    jvals[1] = .{ .l = jhid };
+    jvals[2] = .{ .l = jargs };
+    jvals[3] = .{ .i = timeout_ms };
+
+    const res_obj = call_static(env, cls, mid, &jvals);
+    if (env.*.*.ExceptionCheck) |exc_check| {
+        if (exc_check(env) != 0) {
+            clearHelperJniException(env);
+            return null;
+        }
+    }
+    return copyJStringOwned(env, res_obj);
+}
+
+fn callHelperBridgeList() ?[]u8 {
+    g_helper_bridge_lock.lock();
+    const vm = g_helper_vm;
+    const cls = g_helper_cls;
+    const mid = g_mid_helper_list;
+    g_helper_bridge_lock.unlock();
+    if (vm == null or cls == null or mid == null) return null;
+
+    const env = acquireHelperBridgeEnv(vm) orelse return null;
+    const call_static = env.*.*.CallStaticObjectMethodA orelse return null;
+    var empty: [1]jni.jvalue = undefined;
+    const res_obj = call_static(env, cls, mid, &empty);
+    if (env.*.*.ExceptionCheck) |exc_check| {
+        if (exc_check(env) != 0) {
+            clearHelperJniException(env);
+            return null;
+        }
+    }
+    return copyJStringOwned(env, res_obj);
+}
+
+fn l_splyra_start_helper(L: ?*lua.lua_State) callconv(.c) c_int {
+    var plen: usize = 0;
+    const pptr = lua.luaL_checklstring(L, 1, &plen);
+    var hlen: usize = 0;
+    const hptr = lua.luaL_checklstring(L, 2, &hlen);
+    const args_json = buildArgsJsonFromLua(L, 3);
+    defer if (args_json.len > 0) alloc.free(args_json);
+
+    const raw = callHelperBridgeStartStopExec(.start, pptr[0..plen], hptr[0..hlen], args_json, 0) orelse {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "helpers require Host Sandbox bridge");
+        return 2;
+    };
+    defer alloc.free(raw);
+
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{ .ignore_unknown_fields = true }) catch {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "invalid helper bridge response");
+        return 2;
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "unexpected helper bridge response");
+        return 2;
+    }
+    const obj = parsed.value.object;
+    if (jsonBool(obj, "ok", false)) {
+        if (obj.get("helper")) |h| {
+            pushJsonValueToLua(L, h);
+        } else {
+            lua.lua_createtable(L, 0, 0);
+        }
+        return 1;
+    }
+    const err = jsonString(obj, "error");
+    lua.lua_pushnil(L);
+    if (err.len > 0) lua.lua_pushlstring(L, err.ptr, err.len) else lua.lua_pushstring(L, "start helper failed");
+    return 2;
+}
+
+fn l_splyra_stop_helper(L: ?*lua.lua_State) callconv(.c) c_int {
+    var plen: usize = 0;
+    const pptr = lua.luaL_checklstring(L, 1, &plen);
+    var hlen: usize = 0;
+    const hptr = lua.luaL_checklstring(L, 2, &hlen);
+
+    const raw = callHelperBridgeStartStopExec(.stop, pptr[0..plen], hptr[0..hlen], "", 0) orelse {
+        lua.lua_pushboolean(L, 0);
+        lua.lua_pushstring(L, "helpers require Host Sandbox bridge");
+        return 2;
+    };
+    defer alloc.free(raw);
+
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{ .ignore_unknown_fields = true }) catch {
+        lua.lua_pushboolean(L, 0);
+        lua.lua_pushstring(L, "invalid helper bridge response");
+        return 2;
+    };
+    defer parsed.deinit();
+    if (parsed.value == .object and jsonBool(parsed.value.object, "ok", false)) {
+        lua.lua_pushboolean(L, 1);
+        return 1;
+    }
+    const err = if (parsed.value == .object) jsonString(parsed.value.object, "error") else "";
+    lua.lua_pushboolean(L, 0);
+    if (err.len > 0) lua.lua_pushlstring(L, err.ptr, err.len) else lua.lua_pushstring(L, "helper not running");
+    return 2;
+}
+
+fn l_splyra_helpers(L: ?*lua.lua_State) callconv(.c) c_int {
+    const raw = callHelperBridgeList() orelse {
+        lua.lua_createtable(L, 0, 0);
+        return 1;
+    };
+    defer alloc.free(raw);
+
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{ .ignore_unknown_fields = true }) catch {
+        lua.lua_createtable(L, 0, 0);
+        return 1;
+    };
+    defer parsed.deinit();
+    pushJsonValueToLua(L, parsed.value);
+    return 1;
+}
+
+fn l_splyra_exec_helper(L: ?*lua.lua_State) callconv(.c) c_int {
+    var plen: usize = 0;
+    const pptr = lua.luaL_checklstring(L, 1, &plen);
+    var hlen: usize = 0;
+    const hptr = lua.luaL_checklstring(L, 2, &hlen);
+    const args_json = buildArgsJsonFromLua(L, 3);
+    defer if (args_json.len > 0) alloc.free(args_json);
+    const timeout_ms: i32 = if (lua.lua_gettop(L) >= 4 and lua.lua_type(L, 4) == lua.LUA_TNUMBER)
+        @intCast(lua.lua_tointeger(L, 4))
+    else
+        15000;
+
+    const raw = callHelperBridgeStartStopExec(.exec, pptr[0..plen], hptr[0..hlen], args_json, timeout_ms) orelse {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "helpers require Host Sandbox bridge");
+        return 2;
+    };
+    defer alloc.free(raw);
+
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{ .ignore_unknown_fields = true }) catch {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "invalid helper bridge response");
+        return 2;
+    };
+    defer parsed.deinit();
+    if (parsed.value == .object and jsonBool(parsed.value.object, "ok", false)) {
+        const obj = parsed.value.object;
+        const code_i = if (obj.get("exitCode")) |cv| switch (cv) {
+            .integer => |n| @as(lua.lua_Integer, @intCast(n)),
+            else => @as(lua.lua_Integer, 0),
+        } else 0;
+        const output = jsonString(obj, "output");
+        lua.lua_pushinteger(L, code_i);
+        lua.lua_pushlstring(L, output.ptr, output.len);
+        return 2;
+    }
+    const err = if (parsed.value == .object) jsonString(parsed.value.object, "error") else "";
+    lua.lua_pushnil(L);
+    if (err.len > 0) lua.lua_pushlstring(L, err.ptr, err.len) else lua.lua_pushstring(L, "exec helper failed");
+    return 2;
+}
+
 /// 在 LuaJIT 实例注册插件系统与懒加载器（同时供注入模式与 Host Sandbox 使用）
 pub fn register(L: ?*lua.lua_State) void {
     const top = lua.lua_gettop(L);
@@ -1298,6 +1677,14 @@ pub fn register(L: ?*lua.lua_State) void {
         lua.lua_setfield(L, splyra_tbl, "runtimeMode");
         lua.lua_pushcfunction(L, l_splyra_run_plugin_resets);
         lua.lua_setfield(L, splyra_tbl, "_runPluginResets");
+        lua.lua_pushcfunction(L, l_splyra_start_helper);
+        lua.lua_setfield(L, splyra_tbl, "startHelper");
+        lua.lua_pushcfunction(L, l_splyra_stop_helper);
+        lua.lua_setfield(L, splyra_tbl, "stopHelper");
+        lua.lua_pushcfunction(L, l_splyra_helpers);
+        lua.lua_setfield(L, splyra_tbl, "helpers");
+        lua.lua_pushcfunction(L, l_splyra_exec_helper);
+        lua.lua_setfield(L, splyra_tbl, "execHelper");
     }
     lua.lua_pop(L, 1);
 
@@ -1400,9 +1787,6 @@ fn scanDirNamesOnly(dir_path: []const u8) void {
 
 pub fn listPluginsJson(a: std.mem.Allocator) []u8 {
     g_state_lock.lock();
-    for (BUILTIN_PLUGIN_NAMES) |name| {
-        _ = findOrAllocRecordLocked(name);
-    }
     var pdir_copy: [512]u8 = undefined;
     var ndir_copy: [512]u8 = undefined;
     const pdir_len = copyToBuf(&pdir_copy, g_plugin_dir_buf[0..g_plugin_dir_len]);
@@ -1433,6 +1817,7 @@ pub fn listPluginsJson(a: std.mem.Allocator) []u8 {
                 }
             }
         }
+        if (!rec.loaded and !rec.from_manifest and rec.path_len == 0) continue;
         if (!first) out.append(a, ',') catch {};
         first = false;
 
@@ -1613,10 +1998,12 @@ test "plugin_loader HostApi size, graceful fallback, and reset callbacks" {
         \\local Emu = require("Emu")
         \\assert(Splyra.runtimeMode() == "sandbox")
         \\assert(Emu.isAvailable() == false)
+        \\assert(require("Ebpf").isAvailable() == false)
+        \\assert(require("Trace").isAvailable() == false)
         \\local r, err = Emu.new("arm64")
         \\assert(r == nil and type(err) == "string" and err:find("unavailable") ~= nil)
         \\local list = Splyra.plugins()
-        \\assert(type(list) == "table" and #list >= 3)
+        \\assert(type(list) == "table")
         \\Splyra.reset()
         \\assert(require("Emu").isAvailable() == false)
     ;
@@ -1679,6 +2066,8 @@ test "plugin_loader manifest sync supports pure-lua, disable toggle, and mode ga
         \\assert(Demo.assetsDir == "/tmp/assets")
         \\assert(Demo.configPath == "/tmp/cfg.json")
         \\assert(Demo.add(19, 23) == 42)
+        \\local list = Splyra.plugins()
+        \\assert(type(list) == "table" and #list >= 1)
     ;
     try std.testing.expectEqual(lua.LUA_OK, lua.luaL_loadbuffer(L, check_on.ptr, check_on.len, "=on"));
     try std.testing.expectEqual(lua.LUA_OK, lua.lua_pcall(L, 0, 0, 0));
@@ -1712,4 +2101,22 @@ test "plugin_loader manifest sync supports pure-lua, disable toggle, and mode ga
     // Clean up test manifest entry
     syncManifestsJson("[]");
     refreshLuaPreloads(L);
+
+    // 4. Helper bridge gracefully degrades when no host JNI bridge is attached
+    const check_helpers =
+        \\assert(type(Splyra.startHelper) == "function")
+        \\assert(type(Splyra.stopHelper) == "function")
+        \\assert(type(Splyra.helpers) == "function")
+        \\assert(type(Splyra.execHelper) == "function")
+        \\local h, herr = Splyra.startHelper("dev.test.demolua", "daemon")
+        \\assert(h == nil and type(herr) == "string" and herr:find("Host Sandbox") ~= nil)
+        \\local ok, serr = Splyra.stopHelper("dev.test.demolua", "daemon")
+        \\assert(ok == false and type(serr) == "string")
+        \\local list = Splyra.helpers()
+        \\assert(type(list) == "table" and #list == 0)
+        \\local ec, eerr = Splyra.execHelper("dev.test.demolua", "tool")
+        \\assert(ec == nil and type(eerr) == "string")
+    ;
+    try std.testing.expectEqual(lua.LUA_OK, lua.luaL_loadbuffer(L, check_helpers.ptr, check_helpers.len, "=helpers"));
+    try std.testing.expectEqual(lua.LUA_OK, lua.lua_pcall(L, 0, 0, 0));
 }

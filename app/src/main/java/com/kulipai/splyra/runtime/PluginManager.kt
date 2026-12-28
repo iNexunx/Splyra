@@ -51,6 +51,10 @@ data class PluginInfo(
     val uiPages: List<PluginUiPageContribution> = emptyList(),
     val configFields: List<PluginConfigField> = emptyList(),
     val update: PluginUpdateConfig = PluginUpdateConfig(),
+    // Protocol v1 Phase 3 metadata (defaulted for backward compatibility)
+    val grantedPermissions: List<String> = emptyList(),
+    val helpers: List<PluginHelperExport> = emptyList(),
+    val injectHooks: List<PluginInjectHookContribution> = emptyList(),
 ) {
     fun toJsonObject(): JSONObject = JSONObject().apply {
         put("module", moduleName)
@@ -67,6 +71,9 @@ data class PluginInfo(
         put("modes", JSONArray(modes))
         put("capabilities", JSONArray(capabilities))
         put("permissions", JSONArray(permissions))
+        put("grantedPermissions", JSONArray(grantedPermissions))
+        put("helperCount", helpers.size)
+        put("injectHookCount", injectHooks.size)
         put("stubs", JSONArray(stubs))
         put("hasConfig", configFields.isNotEmpty())
         put("hasUiPage", uiPages.isNotEmpty())
@@ -111,6 +118,77 @@ object PluginManager {
 
     fun configDir(context: Context): File =
         File(pluginsRoot(context), "config").apply { mkdirs() }
+
+    fun dataDir(context: Context, pluginId: String): File {
+        val safeId = pluginId.trim().replace(Regex("[^A-Za-z0-9._-]"), "_").ifEmpty { "unknown" }
+        return File(File(pluginsRoot(context), "data"), safeId).apply { mkdirs() }
+    }
+
+    fun resolveHelperBinary(installDir: File, binaryName: String): File? =
+        resolveAbiBinary(installDir, "bin", binaryName)
+
+    fun resolveModuleLibrary(installDir: File, libraryName: String, preferredAbi: String = primaryAbi()): File? {
+        val preferred = File(installDir, "libs/$preferredAbi/$libraryName")
+        if (preferred.isFile) return preferred
+        return resolveAbiBinary(installDir, "libs", libraryName)
+    }
+
+    fun listInstalledManifests(context: Context): List<Pair<PluginRegistryEntry, PluginManifest>> =
+        loadInstalledManifests(context)
+
+    fun findInstalledManifest(context: Context, pluginIdOrModule: String): Pair<PluginRegistryEntry, PluginManifest>? {
+        val needle = pluginIdOrModule.trim()
+        if (needle.isEmpty()) return null
+        return loadInstalledManifests(context).firstOrNull { (_, m) ->
+            m.id.equals(needle, ignoreCase = true) ||
+                m.modules.any { it.name.equals(needle, ignoreCase = true) }
+        }
+    }
+
+    fun hasPermission(context: Context, pluginId: String, permission: String): Boolean {
+        if (permission !in PluginManifestParser.HIGH_RISK_PERMISSIONS) return true
+        val entry = PluginRegistryStore.load(registryFile(context))
+            .firstOrNull { it.id.equals(pluginId, ignoreCase = true) } ?: return false
+        return entry.grantedPermissions.any { it.equals(permission, ignoreCase = true) }
+    }
+
+    fun setPluginPermission(
+        context: Context,
+        pluginIdOrModule: String,
+        permission: String,
+        granted: Boolean,
+    ): Result<PluginInfo> = runCatching {
+        val needle = pluginIdOrModule.trim()
+        val perm = permission.trim()
+        require(needle.isNotEmpty()) { "Plugin identifier must not be empty" }
+        require(perm.isNotEmpty()) { "Permission must not be empty" }
+        val current = PluginRegistryStore.load(registryFile(context))
+        val target = current.firstOrNull { it.id.equals(needle, ignoreCase = true) }
+            ?: findInstalledManifest(context, needle)?.first
+            ?: throw IllegalStateException("Installed manifest plugin not found: $needle")
+
+        val updated = current.map { entry ->
+            if (entry.id == target.id) {
+                val nextPerms = if (granted) {
+                    (entry.grantedPermissions + perm).distinct()
+                } else {
+                    entry.grantedPermissions.filterNot { it.equals(perm, ignoreCase = true) }
+                }
+                entry.copy(grantedPermissions = nextPerms)
+            } else {
+                entry
+            }
+        }
+        PluginRegistryStore.save(registryFile(context), updated)
+        if (!granted && (perm == "root.exec" || perm == "shizuku.exec")) {
+            PluginHelperManager.stopPluginHelpers(target.id)
+        }
+        ensureSandboxReady(context)
+        listPlugins(context).firstOrNull {
+            it.pluginId.equals(target.id, ignoreCase = true) ||
+                it.moduleName.equals(needle, ignoreCase = true)
+        } ?: throw IllegalStateException("Plugin vanished after updating permission: $needle")
+    }
 
     fun configFile(context: Context, pluginId: String): File {
         val safeId = pluginId.trim().replace(Regex("[^A-Za-z0-9._-]"), "_").ifEmpty { "unknown" }
@@ -246,6 +324,7 @@ object PluginManager {
     }
 
     fun ensureSandboxReady(context: Context): Boolean {
+        PluginHelperManager.initAppContext(context)
         if (!HostSandboxNative.ensureLoaded()) return false
         val pdir = pluginsDir(context).absolutePath
         val ndir = context.applicationInfo.nativeLibraryDir.orEmpty()
@@ -300,6 +379,9 @@ object PluginManager {
                         uiPages = manifest.uiPages,
                         configFields = manifest.configFields,
                         update = manifest.update,
+                        grantedPermissions = entry.grantedPermissions,
+                        helpers = manifest.helpers,
+                        injectHooks = manifest.injectHooks,
                     ),
                 )
                 continue
@@ -339,14 +421,17 @@ object PluginManager {
                         uiPages = manifest.uiPages,
                         configFields = manifest.configFields,
                         update = manifest.update,
+                        grantedPermissions = entry.grantedPermissions,
+                        helpers = manifest.helpers,
+                        injectHooks = manifest.injectHooks,
                     ),
                 )
             }
         }
 
-        // Include remaining legacy flat .so, bundled, or placeholder builtin entries.
+        // Include remaining installed or loaded legacy flat .so / bundled entries only.
         for (rt in runtimeList) {
-            if (rt.moduleName.lowercase() !in coveredMods) {
+            if (rt.moduleName.lowercase() !in coveredMods && (rt.installed || rt.loaded)) {
                 merged.add(rt)
             }
         }
@@ -506,7 +591,10 @@ object PluginManager {
     private fun upsertRegistryEntry(context: Context, entry: PluginRegistryEntry) {
         val current = PluginRegistryStore.load(registryFile(context))
         val prev = current.firstOrNull { it.id == entry.id }
-        val mergedEntry = entry.copy(enabled = prev?.enabled ?: entry.enabled)
+        val mergedEntry = entry.copy(
+            enabled = prev?.enabled ?: entry.enabled,
+            grantedPermissions = prev?.grantedPermissions ?: entry.grantedPermissions,
+        )
         val next = current.filterNot { it.id == entry.id } + mergedEntry
         PluginRegistryStore.save(registryFile(context), next)
     }
@@ -586,6 +674,7 @@ object PluginManager {
                     }
                 }
 
+                PluginHelperManager.stopPluginHelpers(manifest.id)
                 val installDir = File(installedRoot(context), manifest.id)
                 replaceDirectoryAtomically(stageDir, installDir)
 
@@ -651,6 +740,9 @@ object PluginManager {
                     uiPages = manifest.uiPages,
                     configFields = manifest.configFields,
                     update = manifest.update,
+                    grantedPermissions = persisted?.grantedPermissions.orEmpty(),
+                    helpers = manifest.helpers,
+                    injectHooks = manifest.injectHooks,
                 )
             }
 
@@ -708,6 +800,7 @@ object PluginManager {
                 Charsets.UTF_8,
             )
 
+            PluginHelperManager.stopPluginHelpers(manifest.id)
             val installDir = File(installedRoot(context), manifest.id)
             replaceDirectoryAtomically(stageDir, installDir)
             val finalSo = File(installDir, "libs/${primaryAbi()}/$soName")
@@ -790,6 +883,9 @@ object PluginManager {
             if (entry.id == target.id) entry.copy(enabled = enabled) else entry
         }
         PluginRegistryStore.save(registryFile(context), updated)
+        if (!enabled) {
+            PluginHelperManager.stopPluginHelpers(target.id)
+        }
         ensureSandboxReady(context)
         refreshCompletionStubsQuietly(context)
         listPlugins(context).firstOrNull {
@@ -801,6 +897,8 @@ object PluginManager {
     fun removePlugin(context: Context, plugin: PluginInfo): Boolean {
         if (plugin.source != "imported" && plugin.source != "user") return false
         var deletedAny = false
+
+        PluginHelperManager.cleanupPluginHelpers(context, plugin.pluginId)
 
         val installedCanon = installedRoot(context).canonicalPath
         if (plugin.installDir.isNotBlank()) {

@@ -7,6 +7,7 @@ import android.system.Os
 import android.system.OsConstants
 import androidx.core.content.FileProvider
 import com.kulipai.splyra.R
+import com.kulipai.splyra.runtime.PluginDeliveryManager
 import com.kulipai.splyra.settings.SplyraSettings
 import com.kulipai.splyra.settings.StorageChannelMode
 import com.kulipai.splyra.storage.MediaSafStorage
@@ -617,6 +618,9 @@ object ProjectRepository {
                 runCatching {
                     DeploymentRepository.grantAndStoreKernelToken(context, service, pkg)
                 }
+                val _ = runCatching {
+                    PluginDeliveryManager.syncTargetPlugins(context, service, pkg)
+                }
                 val resNote = if (resBytes != null) " + res.sly (${formatSize(resBytes.size)})" else ""
                 return PushResult(
                     success = true,
@@ -669,6 +673,9 @@ object ProjectRepository {
                     MediaSafStorage.setPackageDisabled(context, pkg, false)
                 }
 
+                val _ = runCatching {
+                    PluginDeliveryManager.syncTargetPlugins(context, service, pkg)
+                }
                 val resNote = if (resBytes != null) " + res.sly" else ""
                 return PushResult(
                     success = true,

@@ -289,4 +289,60 @@ class PluginManagerAndSandboxTest {
         assertFalse(SplyraLuaCompletionCatalog.getModuleNames().contains("DemoHello"))
         assertTrue(SplyraLuaCompletionCatalog.getMembersForType("DemoHello").isEmpty())
     }
+
+    @Test
+    fun helperArgs_shellQuote_andDeliveryEligibility() {
+        val expanded = PluginHelperManager.expandHelperArgs(
+            listOf("--sock", "\${socket}", "--bpf", "\${assetsDir}/probe.bpf.o", "--data", "\${dataDir}"),
+            mapOf(
+                "socket" to "/data/local/tmp/h.sock",
+                "assetsDir" to "/files/plugins/ebpf/assets",
+                "dataDir" to "/files/plugins/data/ebpf",
+            ),
+        )
+        assertEquals(
+            listOf("--sock", "/data/local/tmp/h.sock", "--bpf", "/files/plugins/ebpf/assets/probe.bpf.o", "--data", "/files/plugins/data/ebpf"),
+            expanded,
+        )
+        assertEquals("'it'\"'\"'s safe'", PluginHelperManager.shellQuote("it's safe"))
+
+        val baseManifest = PluginManifest(
+            schema = 1,
+            id = "dev.splyra.trace",
+            name = "Trace",
+            version = "0.1.0",
+            runtime = PluginRuntimeReq(modes = listOf("inject", "sandbox")),
+            permissions = listOf("native.dlopen", "inject.target"),
+            capabilities = listOf("lua.module", "inject.delivery"),
+            injectHooks = listOf(
+                PluginInjectHookContribution(
+                    id = "qbdi",
+                    entry = "lua/boot.lua",
+                    scope = listOf("com.example.target"),
+                ),
+            ),
+        )
+        // Missing inject.target consent -> rejected
+        val noConsent = PluginRegistryEntry(id = "dev.splyra.trace", enabled = true, grantedPermissions = emptyList())
+        assertFalse(PluginDeliveryManager.isEligibleForTarget(noConsent, baseManifest, "com.example.target"))
+
+        // Consented + matching scope -> accepted
+        val granted = noConsent.copy(grantedPermissions = listOf("inject.target"))
+        assertTrue(PluginDeliveryManager.isEligibleForTarget(granted, baseManifest, "com.example.target"))
+
+        // Different package outside scope -> rejected
+        assertFalse(PluginDeliveryManager.isEligibleForTarget(granted, baseManifest, "com.other.app"))
+
+        // Disabled -> rejected
+        assertFalse(PluginDeliveryManager.isEligibleForTarget(granted.copy(enabled = false), baseManifest, "com.example.target"))
+
+        // Sandbox-only plugin without inject capability -> rejected
+        val sandboxOnly = baseManifest.copy(
+            runtime = PluginRuntimeReq(modes = listOf("sandbox")),
+            permissions = listOf("native.dlopen"),
+            capabilities = listOf("lua.module"),
+            injectHooks = emptyList(),
+        )
+        assertFalse(PluginDeliveryManager.isEligibleForTarget(granted, sandboxOnly, "com.example.target"))
+    }
 }

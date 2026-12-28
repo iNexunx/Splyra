@@ -511,6 +511,7 @@ object HostSandboxRunner {
 
     suspend fun reset(context: Context) {
         withContext(sandboxDispatcher) {
+            PluginHelperManager.stopSessionHelpers()
             if (PluginManager.ensureSandboxReady(context)) {
                 HostSandboxNative.nativeResetSandbox()
                 drainRingLogsLocked()

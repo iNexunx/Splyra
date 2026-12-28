@@ -65,6 +65,15 @@ data class PluginConfigField(
     val maximum: Double? = null,
 )
 
+data class PluginInjectHookContribution(
+    val id: String,
+    val entry: String,
+    val stage: String = "onPackageReady",
+    val autoEnable: Boolean = false,
+    val deliverLibs: Boolean = false,
+    val scope: List<String> = emptyList(),
+)
+
 data class PluginManifest(
     val schema: Int,
     val id: String,
@@ -90,6 +99,7 @@ data class PluginManifest(
     val assetsDir: String = "assets",
     val uiPage: String = "",
     val uiPages: List<PluginUiPageContribution> = emptyList(),
+    val injectHooks: List<PluginInjectHookContribution> = emptyList(),
     val configFields: List<PluginConfigField> = emptyList(),
     val update: PluginUpdateConfig = PluginUpdateConfig(),
 )
@@ -101,9 +111,16 @@ data class PluginRegistryEntry(
     val sha256: String = "",
     val source: String = "imported",
     val installDir: String = "",
+    val grantedPermissions: List<String> = emptyList(),
 )
 
 object PluginManifestParser {
+    val HIGH_RISK_PERMISSIONS: Set<String> = setOf(
+        "root.exec",
+        "shizuku.exec",
+        "kpm.call",
+        "inject.target",
+    )
     private val ID_RE = Regex("^[a-z0-9][a-z0-9_-]*(\\.[a-z0-9][a-z0-9_-]*)+$")
     private val SEMVER_RE = Regex("^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?$")
     private val MODULE_NAME_RE = Regex("^[A-Za-z][A-Za-z0-9_.-]{0,62}$")
@@ -281,6 +298,27 @@ object PluginManifestParser {
             )
         }
 
+        val injectHooks = mutableListOf<PluginInjectHookContribution>()
+        val injectHooksArr = contributesObj?.optJSONArray("injectHooks")
+        if (injectHooksArr != null) {
+            for (i in 0 until injectHooksArr.length()) {
+                val h = injectHooksArr.optJSONObject(i) ?: continue
+                val hid = h.optString("id", "").trim()
+                val entry = h.optString("entry", "").trim()
+                if (hid.isEmpty() || entry.isEmpty() || !isSafeRelativePath(entry)) continue
+                injectHooks.add(
+                    PluginInjectHookContribution(
+                        id = hid,
+                        entry = entry,
+                        stage = h.optString("stage", "onPackageReady").trim().ifEmpty { "onPackageReady" },
+                        autoEnable = h.optBoolean("autoEnable", false),
+                        deliverLibs = h.optBoolean("deliverLibs", false),
+                        scope = readStringList(h.optJSONArray("scope")),
+                    ),
+                )
+            }
+        }
+
         val configFields = mutableListOf<PluginConfigField>()
         val configProps = obj.optJSONObject("configSchema")?.optJSONObject("properties")
         if (configProps != null) {
@@ -372,6 +410,7 @@ object PluginManifestParser {
             assetsDir = assetsDir,
             uiPage = uiPage,
             uiPages = uiPages,
+            injectHooks = injectHooks,
             configFields = configFields,
             update = updateConfig,
         )
@@ -636,6 +675,14 @@ object PluginRegistryStore {
             val obj = arr.optJSONObject(i) ?: continue
             val id = obj.optString("id", "").trim()
             if (id.isEmpty()) continue
+            val permsArr = obj.optJSONArray("grantedPermissions")
+            val grantedPerms = if (permsArr != null && permsArr.length() > 0) {
+                (0 until permsArr.length())
+                    .mapNotNull { permsArr.optString(it, "").trim().takeIf { s -> s.isNotEmpty() } }
+                    .distinct()
+            } else {
+                emptyList()
+            }
             out.add(
                 PluginRegistryEntry(
                     id = id,
@@ -644,6 +691,7 @@ object PluginRegistryStore {
                     sha256 = obj.optString("sha256", ""),
                     source = obj.optString("source", "imported"),
                     installDir = obj.optString("installDir", ""),
+                    grantedPermissions = grantedPerms,
                 ),
             )
         }
@@ -662,6 +710,7 @@ object PluginRegistryStore {
                     if (e.sha256.isNotEmpty()) put("sha256", e.sha256)
                     put("source", e.source)
                     if (e.installDir.isNotEmpty()) put("installDir", e.installDir)
+                    if (e.grantedPermissions.isNotEmpty()) put("grantedPermissions", JSONArray(e.grantedPermissions))
                 },
             )
         }

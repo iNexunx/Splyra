@@ -1236,7 +1236,8 @@ end
 
 - **插件管理（App 页面 & CLI）**：
   - **App 内管理**：进入「设置 → 原生插件」，在独立管理页查看 `ABI v1` 兼容状态与已安装插件（含版本与来源），未安装 `Emu` 等官方扩展时可一键跳转对应 GitHub Releases 页面下载，并直接导入 `.so` 或含 `.so` 的 `.zip` 发行包。
-  - **CLI 管理**：`./splyra plugin list` 列出设备端已安装插件及官方扩展；`./splyra plugin install emu`（自动从 `splyra-dev/splyra-emu` Releases 下载校验并推送安装，亦支持传入本地 `.so` / `.zip` 或含 `plugin.json` 的插件目录自动打包安装）；`./splyra plugin enable <name>` / `./splyra plugin disable <name>` 启停已安装的清单插件；`./splyra plugin remove <name>` 移除已导入插件；离线本地命令 `./splyra plugin validate <dir-or-zip>` 与 `./splyra plugin pack <dir> [-o out.zip]` 可在无需连接设备时校验并打包 Protocol v1 插件。
+  - **CLI 管理**：`./splyra plugin list` 列出设备端已安装插件及官方扩展；`./splyra plugin install emu`（自动从 `splyra-dev/splyra-emu` Releases 下载校验并推送安装，亦支持传入本地 `.so` / `.zip` 或含 `plugin.json` 的插件目录自动打包安装）；`./splyra plugin enable <name>` / `./splyra plugin disable <name>` 启停已安装的清单插件；`./splyra plugin grant <name> <perm>` / `revoke <name> <perm>` 显式授权/撤销高危权限（`root.exec` / `shizuku.exec` / `kpm.call` / `inject.target`）；`./splyra plugin sync -p <pkg>` 将已授权的 `inject` 插件打包投递至目标进程；`./splyra plugin helpers [list|start|stop] --name <id> --helper <hid>` 管理 `exports.helpers` 辅助进程；`./splyra plugin remove <name>` 移除已导入插件；离线本地命令 `./splyra plugin validate <dir-or-zip>` 与 `./splyra plugin pack <dir> [-o out.zip]` 可在无需连接设备时校验并打包 Protocol v1 插件。
+  - **辅助进程 Lua 桥（Host Sandbox）**：`Splyra.startHelper(pluginId, helperId, [args]) -> table?, err?`、`Splyra.stopHelper(pluginId, helperId) -> boolean, err?`、`Splyra.helpers() -> table[]`、`Splyra.execHelper(pluginId, helperId, [args], [timeoutMs]) -> exitCode?, output?`。
 - **官方 `Emu` 插件 (`splyra-emu`)**：独立以 `libsplyra_emu.so` 外部导入分发（基于 Unicorn ARM64），免目标注入即可在 Host Sandbox 中模拟运行 `.so`：支持 `Emu.new("arm64")`、`alloc`/`map`/`read`/`write`/`reg`/`setReg`/`run`、`loadElf`/`loadElfFile`、`stubImport`（固定返回或 Lua 回调）、`symbol`/`call`。详细 API 与发布包见 `splyra-dev/splyra-emu`（`Stage 4` 稳定并打 tag 后主仓将同步 `Emu` 类型存根）。
 
 ```lua

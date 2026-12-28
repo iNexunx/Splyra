@@ -711,6 +711,25 @@ fn nativeSetKernelToken(
     return if (kernel_lib.setSessionTokenFromHex(slice)) 1 else 0;
 }
 
+fn nativeSyncTargetPlugins(
+    env: [*c]jni.JNIEnv,
+    thiz: jni.jobject,
+    j_json: jni.jstring,
+) callconv(.c) jni.jboolean {
+    _ = thiz;
+    if (j_json == null) return 0;
+    const c_json = env.*.*.GetStringUTFChars.?(env, j_json, null) orelse return 0;
+    defer env.*.*.ReleaseStringUTFChars.?(env, j_json, c_json);
+    const json_slice = std.mem.span(@as([*:0]const u8, @ptrCast(c_json)));
+    plugin_loader.syncManifestsJson(json_slice);
+    lua_engine.lock();
+    defer lua_engine.unlock();
+    if (lua_engine.getState()) |L| {
+        plugin_loader.refreshLuaPreloads(L);
+    }
+    return 1;
+}
+
 fn kpmNativeAdminStatus(
     env: [*c]jni.JNIEnv,
     cls: jni.jclass,
@@ -1365,6 +1384,11 @@ const splyra_module_methods = [_]jni.JNINativeMethod{
         .signature = "(Ljava/lang/String;)Z",
         .fnPtr = @ptrCast(@constCast(&nativeSetKernelToken)),
     },
+    .{
+        .name = "nativeSyncTargetPlugins",
+        .signature = "(Ljava/lang/String;)Z",
+        .fnPtr = @ptrCast(@constCast(&nativeSyncTargetPlugins)),
+    },
 };
 
 const java_bridge_methods = [_]jni.JNINativeMethod{
@@ -1624,6 +1648,7 @@ export fn JNI_OnLoad(vm: [*c]jni.JavaVM, reserved: ?*anyopaque) callconv(.c) jni
     if (sandbox_res == .failed) return jni.JNI_ERR;
 
     kernel_lib.initHostJniBridge(vm, env, isSelfAppProcess());
+    plugin_loader.initHostHelperBridge(vm, env, isSelfAppProcess());
 
     return jni.JNI_VERSION_1_6;
 }

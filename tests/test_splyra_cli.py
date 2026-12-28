@@ -2033,11 +2033,63 @@ class SplyraCliTests(unittest.TestCase):
             self.assertIn("kind=lua", txt)
             self.assertIn("status=disabled", txt)
 
+    def test_plugin_grant_revoke_sync_and_helpers_cli(self):
+        import base64
+
+        def b64_result(code, obj):
+            raw = base64.b64encode(json.dumps(obj).encode("utf-8")).decode("ascii")
+            return f'Broadcast completed: result={code}, data="B64:{raw}"', ""
+
+        for op in ("grant", "revoke"):
+            args = argparse.Namespace(plugin_command=op, name="dev.splyra.ebpf", permission="root.exec", timeout=15.0, json=True)
+            with patch.object(splyra, "ensure_device"), \
+                 patch.object(splyra, "adb_shell_argv", return_value=b64_result(0, {
+                     "ok": True,
+                     "plugin": {"pluginId": "dev.splyra.ebpf", "grantedPermissions": (["root.exec"] if op == "grant" else [])},
+                 })):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    splyra.cmd_plugin(args)
+                obj = json.loads(buf.getvalue())
+                self.assertTrue(obj["ok"])
+
+        sync_args = argparse.Namespace(plugin_command="sync", package="com.example.demo", timeout=20.0, json=True)
+        with patch.object(splyra, "ensure_device"), \
+             patch.object(splyra, "adb_shell_argv", return_value=b64_result(0, {
+                 "ok": True, "package": "com.example.demo", "deliveredPlugins": ["dev.splyra.trace"], "channel": "RemoteFile",
+             })):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                splyra.cmd_plugin(sync_args)
+            obj = json.loads(buf.getvalue())
+            self.assertEqual(obj["deliveredPlugins"], ["dev.splyra.trace"])
+
+        hlp_list = argparse.Namespace(plugin_command="helpers", action="list", name=None, helper=None, timeout=15.0, json=True)
+        with patch.object(splyra, "ensure_device"), \
+             patch.object(splyra, "adb_shell_argv", return_value=b64_result(0, {"ok": True, "helpers": []})):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                splyra.cmd_plugin(hlp_list)
+            self.assertEqual(json.loads(buf.getvalue())["helpers"], [])
+
+        for act in ("start", "stop"):
+            hlp_args = argparse.Namespace(plugin_command="helpers", action=act, name="dev.splyra.ebpf", helper="ebpf_daemon", timeout=15.0, json=True)
+            with patch.object(splyra, "ensure_device"), \
+                 patch.object(splyra, "adb_shell_argv", return_value=b64_result(0, {
+                     "ok": True, "helper": {"pluginId": "dev.splyra.ebpf", "helperId": "ebpf_daemon", "pid": 1234},
+                 })):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    splyra.cmd_plugin(hlp_args)
+                self.assertTrue(json.loads(buf.getvalue())["ok"])
+
     def test_proguard_keeps_kpm_jni_bridge_methods(self):
         repo_root = pathlib.Path(__file__).resolve().parents[1]
         rules = (repo_root / "app/proguard-rules.pro").read_text(encoding="utf-8")
         self.assertIn("com.kulipai.splyra.runtime.KpmBridgeController", rules)
         self.assertIn("nativeBridgeFindPids", rules)
+        self.assertIn("com.kulipai.splyra.runtime.PluginHelperManager", rules)
+        self.assertIn("nativeBridgeStartHelper", rules)
         self.assertIn("nativeBridgeReadProcMaps", rules)
         self.assertIn("nativeBridgeListTids", rules)
         self.assertIn("com.kulipai.splyra.runtime.HostSandboxNative", rules)

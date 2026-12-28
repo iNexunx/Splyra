@@ -45,6 +45,7 @@ data class DeployedScriptItem(
 object DeploymentRepository {
     const val REMOTE_CONFIG_FILE = "splyra_config.json"
     const val REMOTE_KP_TOKEN_PREFIX = "splyra_kp_token_"
+    const val REMOTE_PLUGINS_PREFIX = "splyra_plugins_"
 
     private const val REMOTE_DISABLED_PREFIX = "splyra_disabled_"
     private const val REMOTE_IDX_PREFIX = "splyra_idx_"
@@ -179,6 +180,7 @@ object DeploymentRepository {
                     name.startsWith(REMOTE_DISABLED_PREFIX) ||
                     name == REMOTE_CONFIG_FILE ||
                     name.startsWith(REMOTE_KP_TOKEN_PREFIX) ||
+                    name.startsWith(REMOTE_PLUGINS_PREFIX) ||
                     name.startsWith(REMOTE_IDX_PREFIX) ||
                     name.startsWith(REMOTE_PCODE_PREFIX) ||
                     name.startsWith(REMOTE_PRES_PREFIX)
