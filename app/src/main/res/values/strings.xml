@@ -6,6 +6,7 @@
     <string name="lang_follow_system">Follow system</string>
     <string name="lang_zh_cn">简体中文</string>
     <string name="lang_en">English</string>
+    <string name="lang_es">Español</string>
 
     <string name="settings_title">Settings</string>
     <string name="settings_subtitle">Appearance, storage channels, permissions &amp; about</string>

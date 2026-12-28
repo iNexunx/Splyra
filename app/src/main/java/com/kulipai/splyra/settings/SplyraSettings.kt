@@ -3,7 +3,6 @@ package com.kulipai.splyra.settings
 import android.content.Context
 import android.content.SharedPreferences
 import android.content.res.Configuration
-import android.content.res.Resources
 import android.os.LocaleList
 import androidx.annotation.StringRes
 import com.kulipai.splyra.R
@@ -23,6 +22,7 @@ enum class AppLanguage(
     FOLLOW_SYSTEM("跟随系统", "", R.string.lang_follow_system),
     ZH_CN("简体中文", "zh-CN", R.string.lang_zh_cn),
     EN("English", "en", R.string.lang_en),
+    ES("Español", "es", R.string.lang_es),
     ;
 
     fun displayLabel(context: Context): String = context.getString(labelRes)
@@ -250,8 +250,8 @@ object SplyraSettings {
                 .getString(KEY_LANGUAGE, null)
             val lang = AppLanguage.fromName(langName)
             val locale = if (lang == AppLanguage.FOLLOW_SYSTEM) {
-                val systemLocales = Resources.getSystem().configuration.locales
-                if (!systemLocales.isEmpty) systemLocales.get(0) else Locale.getDefault()
+                val contextLocales = base.resources.configuration.locales
+                if (!contextLocales.isEmpty) contextLocales.get(0) else Locale.getDefault()
             } else {
                 Locale.forLanguageTag(lang.tag)
             }
