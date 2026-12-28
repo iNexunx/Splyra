@@ -156,4 +156,80 @@ class PluginManagerAndSandboxTest {
             tmpDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun extractStructuredZip_extractsManifestAndAssets_stripsWrapper_andRejectsTraversal() {
+        val tmpDir = Files.createTempDirectory("splyra_plugin_proto_test").toFile()
+        try {
+            val manifestJson = """{"schema":1,"id":"dev.test.demo","name":"Demo","version":"1.0.0"}"""
+
+            // 1. Root-level plugin.json with lua/, stubs/, assets/
+            val rootZip = File(tmpDir, "demo.zip")
+            ZipOutputStream(FileOutputStream(rootZip)).use { zos ->
+                zos.putNextEntry(ZipEntry("plugin.json"))
+                zos.write(manifestJson.toByteArray())
+                zos.closeEntry()
+                zos.putNextEntry(ZipEntry("lua/init.lua"))
+                zos.write("return {}".toByteArray())
+                zos.closeEntry()
+                zos.putNextEntry(ZipEntry("stubs/Demo.lua"))
+                zos.write("---@meta\n".toByteArray())
+                zos.closeEntry()
+                zos.putNextEntry(ZipEntry("assets/data.bin"))
+                zos.write(byteArrayOf(1, 2, 3, 4))
+                zos.closeEntry()
+            }
+            val rootOut = File(tmpDir, "out_root")
+            val extractedRoot = PluginZipInspector.extractStructuredZip(rootZip, rootOut).getOrThrow()
+            assertTrue(extractedRoot != null && extractedRoot.isFile)
+            assertTrue(File(rootOut, "lua/init.lua").isFile)
+            assertTrue(File(rootOut, "stubs/Demo.lua").isFile)
+            assertEquals(4L, File(rootOut, "assets/data.bin").length())
+
+            // 2. Single top-level wrapper folder
+            val wrappedZip = File(tmpDir, "wrapped.zip")
+            ZipOutputStream(FileOutputStream(wrappedZip)).use { zos ->
+                zos.putNextEntry(ZipEntry("demo-1.0.0/plugin.json"))
+                zos.write(manifestJson.toByteArray())
+                zos.closeEntry()
+                zos.putNextEntry(ZipEntry("demo-1.0.0/lua/init.lua"))
+                zos.write("return {}".toByteArray())
+                zos.closeEntry()
+            }
+            val wrappedOut = File(tmpDir, "out_wrapped")
+            val extractedWrapped = PluginZipInspector.extractStructuredZip(wrappedZip, wrappedOut).getOrThrow()
+            assertTrue(extractedWrapped != null && extractedWrapped.isFile)
+            assertTrue(File(wrappedOut, "lua/init.lua").isFile)
+
+            // 3. Legacy ZIP without plugin.json returns null cleanly
+            val legacyZip = File(tmpDir, "legacy.zip")
+            ZipOutputStream(FileOutputStream(legacyZip)).use { zos ->
+                zos.putNextEntry(ZipEntry("arm64-v8a/libsplyra_emu.so"))
+                zos.write(ByteArray(128))
+                zos.closeEntry()
+            }
+            val legacyOut = File(tmpDir, "out_legacy")
+            assertTrue(PluginZipInspector.extractStructuredZip(legacyZip, legacyOut).getOrThrow() == null)
+
+            // 4. Zip-slip entry rejected
+            val evilZip = File(tmpDir, "evil.zip")
+            ZipOutputStream(FileOutputStream(evilZip)).use { zos ->
+                zos.putNextEntry(ZipEntry("plugin.json"))
+                zos.write(manifestJson.toByteArray())
+                zos.closeEntry()
+                zos.putNextEntry(ZipEntry("../escape.lua"))
+                zos.write("bad".toByteArray())
+                zos.closeEntry()
+            }
+            val evilOut = File(tmpDir, "out_evil")
+            assertTrue(PluginZipInspector.extractStructuredZip(evilZip, evilOut).isFailure)
+
+            // 5. SHA-256 helper produces 64 lowercase hex chars
+            val sha = PluginRegistryStore.sha256Hex(rootZip)
+            assertEquals(64, sha.length)
+            assertTrue(sha.all { it in '0'..'9' || it in 'a'..'f' })
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
 }

@@ -33,24 +33,47 @@ data class PluginInfo(
     val source: String, // "imported", "bundled", "none"
     val path: String,
     val error: String,
+    // Protocol v1 metadata (defaulted for backward compatibility)
+    val name: String = moduleName,
+    val author: String = "",
+    val license: String = "",
+    val repository: String = "",
+    val enabled: Boolean = true,
+    val kind: String = "native", // "native" | "lua" | "hybrid"
+    val modes: List<String> = listOf("sandbox"),
+    val capabilities: List<String> = emptyList(),
+    val permissions: List<String> = emptyList(),
+    val installDir: String = "",
+    val hasManifest: Boolean = false,
 ) {
     fun toJsonObject(): JSONObject = JSONObject().apply {
         put("module", moduleName)
         put("pluginId", pluginId)
+        put("name", name)
         put("version", version)
         put("description", description)
+        put("author", author)
+        put("license", license)
+        put("repository", repository)
         put("abiVersion", abiVersion)
+        put("enabled", enabled)
+        put("kind", kind)
+        put("modes", JSONArray(modes))
+        put("capabilities", JSONArray(capabilities))
+        put("permissions", JSONArray(permissions))
         put("loaded", loaded)
         put("available", available)
         put("installed", installed)
         put("source", source)
         put("path", path)
+        put("installDir", installDir)
+        put("hasManifest", hasManifest)
         put("error", error)
     }
 }
 
 object PluginManager {
-    private val SAFE_MOD_NAME_RE = Regex("^[A-Za-z][A-Za-z0-9_]{0,62}$")
+    private val SAFE_MOD_NAME_RE = Regex("^[A-Za-z][A-Za-z0-9_.-]{0,62}$")
     private const val MAX_EXTRACTED_SO_BYTES = 64L * 1024L * 1024L
 
     val OFFICIAL_CATALOG: List<OfficialPluginSpec> = listOf(
@@ -67,22 +90,192 @@ object PluginManager {
 
     fun primaryAbi(): String = Build.SUPPORTED_ABIS.firstOrNull()?.ifBlank { null } ?: "arm64-v8a"
 
+    fun pluginsRoot(context: Context): File =
+        File(context.filesDir, "plugins").apply { mkdirs() }
+
+    fun installedRoot(context: Context): File =
+        File(pluginsRoot(context), "installed").apply { mkdirs() }
+
+    fun registryFile(context: Context): File =
+        File(pluginsRoot(context), "registry.json")
+
+    /** Legacy flat ABI directory kept for backward compatibility with older imports. */
     fun pluginsDir(context: Context): File =
-        File(context.filesDir, "plugins/${primaryAbi()}").apply { mkdirs() }
+        File(pluginsRoot(context), primaryAbi()).apply { mkdirs() }
+
+    private fun resolveAbiBinary(installDir: File, subDir: String, fileName: String): File? {
+        val primary = File(installDir, "$subDir/${primaryAbi()}/$fileName")
+        if (primary.isFile) return primary
+        val arm64 = File(installDir, "$subDir/arm64-v8a/$fileName")
+        if (arm64.isFile) return arm64
+        val flat = File(installDir, "$subDir/$fileName")
+        if (flat.isFile) return flat
+        return null
+    }
+
+    private fun loadInstalledManifests(context: Context): List<Pair<PluginRegistryEntry, PluginManifest>> {
+        val entries = PluginRegistryStore.load(registryFile(context))
+        val out = mutableListOf<Pair<PluginRegistryEntry, PluginManifest>>()
+        for (entry in entries) {
+            val dir = if (entry.installDir.isNotBlank()) {
+                File(entry.installDir)
+            } else {
+                File(installedRoot(context), entry.id)
+            }
+            val manifestFile = File(dir, "plugin.json")
+            if (!manifestFile.isFile) continue
+            val text = runCatching { manifestFile.readText(Charsets.UTF_8) }.getOrNull() ?: continue
+            val manifest = PluginManifestParser.parse(text).getOrNull() ?: continue
+            out.add(entry.copy(installDir = dir.absolutePath) to manifest)
+        }
+        return out
+    }
+
+    fun buildNativeSyncPayloadJson(context: Context): String {
+        val arr = JSONArray()
+        for ((entry, manifest) in loadInstalledManifests(context)) {
+            val dir = File(entry.installDir)
+            val assetsDirFile = File(dir, manifest.assetsDir)
+            val assetsPath = if (assetsDirFile.isDirectory) assetsDirFile.absolutePath else ""
+            for (mod in manifest.modules) {
+                val soPath = if (mod.library.isNotEmpty()) {
+                    resolveAbiBinary(dir, "libs", mod.library)?.absolutePath.orEmpty()
+                } else {
+                    ""
+                }
+                val luaEntryPath = if (mod.entry.isNotEmpty()) {
+                    File(dir, mod.entry).takeIf { it.isFile }?.absolutePath.orEmpty()
+                } else {
+                    ""
+                }
+                val luaWrapperPath = if (mod.luaWrapper.isNotEmpty()) {
+                    File(dir, mod.luaWrapper).takeIf { it.isFile }?.absolutePath.orEmpty()
+                } else {
+                    ""
+                }
+                val effectiveModes = mod.modes.ifEmpty { manifest.runtime.modes }
+                arr.put(
+                    JSONObject().apply {
+                        put("module", mod.name)
+                        put("pluginId", manifest.id)
+                        put("name", manifest.name)
+                        put("version", manifest.version)
+                        put("description", manifest.summary.ifEmpty { manifest.description })
+                        put("abiVersion", manifest.abiVersion)
+                        put("kind", mod.kind)
+                        put("enabled", entry.enabled)
+                        put("preload", mod.preload)
+                        put("modes", JSONArray(effectiveModes))
+                        put("soPath", soPath)
+                        put("luaEntry", luaEntryPath)
+                        put("luaWrapper", luaWrapperPath)
+                        put("installDir", dir.absolutePath)
+                        put("assetsDir", assetsPath)
+                    },
+                )
+            }
+        }
+        return arr.toString()
+    }
 
     fun ensureSandboxReady(context: Context): Boolean {
         if (!HostSandboxNative.ensureLoaded()) return false
         val pdir = pluginsDir(context).absolutePath
         val ndir = context.applicationInfo.nativeLibraryDir.orEmpty()
-        return runCatching {
+        val initOk = runCatching {
             HostSandboxNative.nativeInitSandbox(pdir, ndir)
         }.getOrDefault(false)
+        if (!initOk) return false
+        val syncJson = runCatching { buildNativeSyncPayloadJson(context) }.getOrDefault("[]")
+        runCatching {
+            HostSandboxNative.nativeSyncPluginManifests(syncJson)
+        }
+        return true
     }
 
     fun listPlugins(context: Context): List<PluginInfo> {
         if (!ensureSandboxReady(context)) return emptyList()
-        val raw = runCatching { HostSandboxNative.nativeListPluginsJson() }.getOrElse { return emptyList() }
-        return parsePluginsJson(raw)
+        val raw = runCatching { HostSandboxNative.nativeListPluginsJson() }.getOrElse { "[]" }
+        val runtimeList = parsePluginsJson(raw)
+        val runtimeByMod = runtimeList.associateBy { it.moduleName.lowercase() }
+
+        val merged = mutableListOf<PluginInfo>()
+        val coveredMods = mutableSetOf<String>()
+
+        for ((entry, manifest) in loadInstalledManifests(context)) {
+            val dir = File(entry.installDir)
+            if (manifest.modules.isEmpty()) {
+                merged.add(
+                    PluginInfo(
+                        moduleName = manifest.name,
+                        pluginId = manifest.id,
+                        name = manifest.name,
+                        version = manifest.version,
+                        description = manifest.summary.ifEmpty { manifest.description },
+                        author = manifest.authorName,
+                        license = manifest.license,
+                        repository = manifest.repository,
+                        abiVersion = manifest.abiVersion,
+                        enabled = entry.enabled,
+                        kind = "lua",
+                        modes = manifest.runtime.modes,
+                        capabilities = manifest.capabilities,
+                        permissions = manifest.permissions,
+                        loaded = false,
+                        available = false,
+                        installed = true,
+                        source = entry.source,
+                        path = dir.absolutePath,
+                        installDir = dir.absolutePath,
+                        hasManifest = true,
+                        error = "",
+                    ),
+                )
+                continue
+            }
+            for (mod in manifest.modules) {
+                coveredMods.add(mod.name.lowercase())
+                val rt = runtimeByMod[mod.name.lowercase()]
+                val primaryPath = when (mod.kind) {
+                    "lua" -> File(dir, mod.entry).absolutePath
+                    else -> resolveAbiBinary(dir, "libs", mod.library)?.absolutePath ?: dir.absolutePath
+                }
+                merged.add(
+                    PluginInfo(
+                        moduleName = mod.name,
+                        pluginId = manifest.id,
+                        name = manifest.name,
+                        version = manifest.version,
+                        description = manifest.summary.ifEmpty { manifest.description },
+                        author = manifest.authorName,
+                        license = manifest.license,
+                        repository = manifest.repository,
+                        abiVersion = manifest.abiVersion,
+                        enabled = entry.enabled,
+                        kind = mod.kind,
+                        modes = mod.modes.ifEmpty { manifest.runtime.modes },
+                        capabilities = manifest.capabilities,
+                        permissions = manifest.permissions,
+                        loaded = if (entry.enabled) (rt?.loaded ?: false) else false,
+                        available = if (entry.enabled) (rt?.available ?: false) else false,
+                        installed = true,
+                        source = entry.source,
+                        path = primaryPath,
+                        installDir = dir.absolutePath,
+                        hasManifest = true,
+                        error = rt?.error.orEmpty(),
+                    ),
+                )
+            }
+        }
+
+        // Include remaining legacy flat .so, bundled, or placeholder builtin entries.
+        for (rt in runtimeList) {
+            if (rt.moduleName.lowercase() !in coveredMods) {
+                merged.add(rt)
+            }
+        }
+        return merged
     }
 
     fun listPluginsPayloadJson(context: Context): String {
@@ -94,7 +287,9 @@ object PluginManager {
         return JSONObject().apply {
             put("abi", primaryAbi())
             put("abiVersion", 1)
-            put("pluginsDir", pluginsDir(context).absolutePath)
+            put("protocolSchema", 1)
+            put("pluginsDir", installedRoot(context).absolutePath)
+            put("legacyPluginsDir", pluginsDir(context).absolutePath)
             put("plugins", arr)
         }.toString()
     }
@@ -106,18 +301,33 @@ object PluginManager {
             val obj = arr.optJSONObject(i) ?: continue
             val modName = obj.optString("module", "").trim()
             if (modName.isEmpty()) continue
+            val modesArr = obj.optJSONArray("modes")
+            val modes = if (modesArr != null && modesArr.length() > 0) {
+                (0 until modesArr.length()).mapNotNull { modesArr.optString(it).takeIf { s -> s.isNotBlank() } }
+            } else {
+                listOf("sandbox")
+            }
             out.add(
                 PluginInfo(
                     moduleName = modName,
                     pluginId = obj.optString("pluginId", modName),
+                    name = obj.optString("name", modName),
                     version = obj.optString("version", ""),
                     description = obj.optString("description", ""),
+                    author = obj.optString("author", ""),
+                    license = obj.optString("license", ""),
+                    repository = obj.optString("repository", ""),
                     abiVersion = obj.optInt("abiVersion", 1),
+                    enabled = obj.optBoolean("enabled", true),
+                    kind = obj.optString("kind", "native"),
+                    modes = modes,
                     loaded = obj.optBoolean("loaded", false),
                     available = obj.optBoolean("available", false),
                     installed = obj.optBoolean("installed", false),
                     source = obj.optString("source", "none"),
                     path = obj.optString("path", ""),
+                    installDir = obj.optString("installDir", ""),
+                    hasManifest = obj.optBoolean("hasManifest", false),
                     error = obj.optString("error", ""),
                 ),
             )
@@ -218,34 +428,171 @@ object PluginManager {
             magic[2] == 'L'.code.toByte() &&
             magic[3] == 'F'.code.toByte()
 
+    private fun upsertRegistryEntry(context: Context, entry: PluginRegistryEntry) {
+        val current = PluginRegistryStore.load(registryFile(context))
+        val prev = current.firstOrNull { it.id == entry.id }
+        val mergedEntry = entry.copy(enabled = prev?.enabled ?: entry.enabled)
+        val next = current.filterNot { it.id == entry.id } + mergedEntry
+        PluginRegistryStore.save(registryFile(context), next)
+    }
+
+    private fun cleanupLegacyFlatSo(context: Context, moduleName: String) {
+        val legacy = File(pluginsDir(context), "libsplyra_${moduleName.lowercase()}.so")
+        if (legacy.isFile) {
+            runCatching { legacy.delete() }
+        }
+    }
+
+    private fun replaceDirectoryAtomically(stageDir: File, targetDir: File) {
+        targetDir.parentFile?.mkdirs()
+        val backupDir = File(targetDir.parentFile, "${targetDir.name}.bak_${System.currentTimeMillis()}")
+        val hadTarget = targetDir.exists()
+        if (hadTarget && !targetDir.renameTo(backupDir)) {
+            targetDir.deleteRecursively()
+        }
+        if (!stageDir.renameTo(targetDir)) {
+            stageDir.copyRecursively(targetDir, overwrite = true)
+            stageDir.deleteRecursively()
+        }
+        if (backupDir.exists()) {
+            backupDir.deleteRecursively()
+        }
+    }
+
     fun importPluginFromFile(context: Context, sourceFile: File): Result<PluginInfo> = runCatching {
         check(ensureSandboxReady(context)) { "Native sandbox library failed to load" }
         require(sourceFile.isFile && sourceFile.length() > 64L) {
             "Selected file is missing or too small to be a valid plugin"
         }
 
+        val sha256 = PluginRegistryStore.sha256Hex(sourceFile)
         val probeDir = File(context.cacheDir, "plugin_probe").apply { mkdirs() }
-        val tmpFile = File(probeDir, "probe_${System.currentTimeMillis()}.so")
+        val stageDir = File(probeDir, "stage_${System.currentTimeMillis()}")
+        val tmpSoFile = File(probeDir, "probe_${System.currentTimeMillis()}.so")
+
         try {
             val magic = readMagic4(sourceFile)
+            val manifestFile = if (isZipMagic(magic)) {
+                PluginZipInspector.extractStructuredZip(sourceFile, stageDir).getOrThrow()
+            } else {
+                null
+            }
+
+            if (manifestFile != null) {
+                // Path A: Protocol v1 ZIP package with plugin.json
+                val manifest = PluginManifestParser.parse(manifestFile.readText(Charsets.UTF_8)).getOrThrow()
+
+                for (mod in manifest.modules) {
+                    if (mod.kind == "native" || mod.kind == "hybrid") {
+                        val soFile = resolveAbiBinary(stageDir, "libs", mod.library)
+                            ?: throw IllegalStateException(
+                                "Missing native library 'libs/${primaryAbi()}/${mod.library}' for module '${mod.name}'",
+                            )
+                        soFile.setReadable(true, false)
+                        soFile.setExecutable(true, false)
+                        val probe = JSONObject(HostSandboxNative.nativeProbePluginSo(soFile.absolutePath))
+                        if (!probe.optBoolean("ok", false)) {
+                            throw IllegalStateException(probe.optString("error", "Invalid native library: ${mod.library}"))
+                        }
+                    }
+                    if (mod.kind == "lua") {
+                        val entryFile = File(stageDir, mod.entry)
+                        require(entryFile.isFile) { "Missing Lua entry '${mod.entry}' for module '${mod.name}'" }
+                    }
+                    if (mod.luaWrapper.isNotEmpty()) {
+                        val wrapFile = File(stageDir, mod.luaWrapper)
+                        require(wrapFile.isFile) { "Missing Lua wrapper '${mod.luaWrapper}' for module '${mod.name}'" }
+                    }
+                }
+                for (helper in manifest.helpers) {
+                    resolveAbiBinary(stageDir, "bin", helper.binary)?.let { bin ->
+                        bin.setReadable(true, false)
+                        bin.setExecutable(true, false)
+                    }
+                }
+
+                val installDir = File(installedRoot(context), manifest.id)
+                replaceDirectoryAtomically(stageDir, installDir)
+
+                // Ensure executable permissions survive move
+                for (mod in manifest.modules) {
+                    if (mod.library.isNotEmpty()) {
+                        resolveAbiBinary(installDir, "libs", mod.library)?.let { f ->
+                            f.setReadable(true, false)
+                            f.setExecutable(true, false)
+                        }
+                    }
+                    cleanupLegacyFlatSo(context, mod.name)
+                }
+
+                val entry = PluginRegistryEntry(
+                    id = manifest.id,
+                    enabled = true,
+                    installedAtMs = System.currentTimeMillis(),
+                    sha256 = sha256,
+                    source = "imported",
+                    installDir = installDir.absolutePath,
+                )
+                upsertRegistryEntry(context, entry)
+                ensureSandboxReady(context)
+
+                val primaryMod = manifest.modules.firstOrNull()
+                val primaryPath = if (primaryMod != null) {
+                    when (primaryMod.kind) {
+                        "lua" -> File(installDir, primaryMod.entry).absolutePath
+                        else -> resolveAbiBinary(installDir, "libs", primaryMod.library)?.absolutePath
+                            ?: installDir.absolutePath
+                    }
+                } else {
+                    installDir.absolutePath
+                }
+
+                val persisted = PluginRegistryStore.load(registryFile(context)).firstOrNull { it.id == manifest.id }
+                return@runCatching PluginInfo(
+                    moduleName = primaryMod?.name ?: manifest.name,
+                    pluginId = manifest.id,
+                    name = manifest.name,
+                    version = manifest.version,
+                    description = manifest.summary.ifEmpty { manifest.description },
+                    author = manifest.authorName,
+                    license = manifest.license,
+                    repository = manifest.repository,
+                    abiVersion = manifest.abiVersion,
+                    enabled = persisted?.enabled ?: true,
+                    kind = primaryMod?.kind ?: "lua",
+                    modes = primaryMod?.modes?.ifEmpty { manifest.runtime.modes } ?: manifest.runtime.modes,
+                    capabilities = manifest.capabilities,
+                    permissions = manifest.permissions,
+                    loaded = false,
+                    available = false,
+                    installed = true,
+                    source = "imported",
+                    path = primaryPath,
+                    installDir = installDir.absolutePath,
+                    hasManifest = true,
+                    error = "",
+                )
+            }
+
+            // Path B: Legacy bare .so or legacy ZIP without plugin.json
             when {
                 isZipMagic(magic) -> {
-                    val extracted = extractSoFromZip(sourceFile, tmpFile, primaryAbi())
-                    check(extracted) { "ZIP archive does not contain a valid .so plugin" }
+                    val extracted = extractSoFromZip(sourceFile, tmpSoFile, primaryAbi())
+                    check(extracted) { "ZIP archive contains neither plugin.json nor a valid .so plugin" }
                 }
                 isElfMagic(magic) -> {
-                    sourceFile.copyTo(tmpFile, overwrite = true)
+                    sourceFile.copyTo(tmpSoFile, overwrite = true)
                 }
                 else -> {
-                    throw IllegalArgumentException("Unsupported plugin file format (expected .so or .zip)")
+                    throw IllegalArgumentException("Unsupported plugin file format (expected .zip or .so)")
                 }
             }
 
-            require(tmpFile.length() > 64L) { "Extracted plugin .so is too small" }
-            tmpFile.setReadable(true, false)
-            tmpFile.setExecutable(true, false)
+            require(tmpSoFile.length() > 64L) { "Extracted plugin .so is too small" }
+            tmpSoFile.setReadable(true, false)
+            tmpSoFile.setExecutable(true, false)
 
-            val probeRaw = HostSandboxNative.nativeProbePluginSo(tmpFile.absolutePath)
+            val probeRaw = HostSandboxNative.nativeProbePluginSo(tmpSoFile.absolutePath)
             val probe = JSONObject(probeRaw)
             if (!probe.optBoolean("ok", false)) {
                 throw IllegalStateException(probe.optString("error", "Invalid Splyra plugin .so"))
@@ -254,29 +601,81 @@ object PluginManager {
             val rawMod = probe.optString("module", "Custom").trim()
             val modName = if (SAFE_MOD_NAME_RE.matches(rawMod)) rawMod else "Custom"
             val soName = "libsplyra_${modName.lowercase()}.so"
-            val destFile = File(pluginsDir(context), soName)
-            tmpFile.copyTo(destFile, overwrite = true)
-            destFile.setReadable(true, false)
-            destFile.setExecutable(true, false)
 
-            // Re-register search dirs so new plugin is preloaded immediately
-            ensureSandboxReady(context)
-
-            PluginInfo(
+            val embeddedJson = probe.optString("manifestJson", "").trim()
+            val manifest = (if (embeddedJson.isNotEmpty()) {
+                PluginManifestParser.parse(embeddedJson).getOrNull()
+            } else {
+                null
+            }) ?: PluginManifestParser.synthesizeLegacy(
                 moduleName = modName,
                 pluginId = probe.optString("pluginId", modName),
                 version = probe.optString("version", "0.1.0"),
                 description = probe.optString("description", ""),
                 abiVersion = probe.optInt("abiVersion", 1),
+                soName = soName,
+                abi = primaryAbi(),
+            )
+
+            stageDir.mkdirs()
+            val targetSo = File(stageDir, "libs/${primaryAbi()}/$soName")
+            targetSo.parentFile?.mkdirs()
+            tmpSoFile.copyTo(targetSo, overwrite = true)
+            targetSo.setReadable(true, false)
+            targetSo.setExecutable(true, false)
+            File(stageDir, "plugin.json").writeText(
+                PluginManifestParser.toJson(manifest).toString(2) + "\n",
+                Charsets.UTF_8,
+            )
+
+            val installDir = File(installedRoot(context), manifest.id)
+            replaceDirectoryAtomically(stageDir, installDir)
+            val finalSo = File(installDir, "libs/${primaryAbi()}/$soName")
+            finalSo.setReadable(true, false)
+            finalSo.setExecutable(true, false)
+            cleanupLegacyFlatSo(context, modName)
+
+            upsertRegistryEntry(
+                context,
+                PluginRegistryEntry(
+                    id = manifest.id,
+                    enabled = true,
+                    installedAtMs = System.currentTimeMillis(),
+                    sha256 = sha256,
+                    source = "imported",
+                    installDir = installDir.absolutePath,
+                ),
+            )
+            ensureSandboxReady(context)
+
+            val persisted = PluginRegistryStore.load(registryFile(context)).firstOrNull { it.id == manifest.id }
+            PluginInfo(
+                moduleName = modName,
+                pluginId = manifest.id,
+                name = manifest.name,
+                version = manifest.version,
+                description = manifest.description,
+                author = manifest.authorName,
+                license = manifest.license,
+                repository = manifest.repository,
+                abiVersion = manifest.abiVersion,
+                enabled = persisted?.enabled ?: true,
+                kind = "native",
+                modes = manifest.runtime.modes,
+                capabilities = manifest.capabilities,
+                permissions = manifest.permissions,
                 loaded = false,
                 available = false,
                 installed = true,
                 source = "imported",
-                path = destFile.absolutePath,
+                path = finalSo.absolutePath,
+                installDir = installDir.absolutePath,
+                hasManifest = true,
                 error = "",
             )
         } finally {
-            tmpFile.delete()
+            stageDir.deleteRecursively()
+            tmpSoFile.delete()
         }
     }
 
@@ -296,17 +695,62 @@ object PluginManager {
         }
     }
 
+    fun setPluginEnabled(context: Context, pluginIdOrModule: String, enabled: Boolean): Result<PluginInfo> = runCatching {
+        val needle = pluginIdOrModule.trim()
+        require(needle.isNotEmpty()) { "Plugin identifier must not be empty" }
+        val current = PluginRegistryStore.load(registryFile(context))
+        val target = current.firstOrNull { it.id.equals(needle, ignoreCase = true) }
+            ?: loadInstalledManifests(context).firstOrNull { (_, m) ->
+                m.id.equals(needle, ignoreCase = true) ||
+                    m.modules.any { it.name.equals(needle, ignoreCase = true) }
+            }?.first
+            ?: throw IllegalStateException("Installed manifest plugin not found: $needle")
+
+        val updated = current.map { entry ->
+            if (entry.id == target.id) entry.copy(enabled = enabled) else entry
+        }
+        PluginRegistryStore.save(registryFile(context), updated)
+        ensureSandboxReady(context)
+        listPlugins(context).firstOrNull {
+            it.pluginId.equals(target.id, ignoreCase = true) ||
+                it.moduleName.equals(needle, ignoreCase = true)
+        } ?: throw IllegalStateException("Plugin vanished after toggling: $needle")
+    }
+
     fun removePlugin(context: Context, plugin: PluginInfo): Boolean {
-        if ((plugin.source != "imported" && plugin.source != "user") || plugin.path.isBlank()) return false
-        val pdirCanonical = pluginsDir(context).canonicalPath
-        val target = File(plugin.path)
-        val targetCanonical = runCatching { target.canonicalPath }.getOrNull() ?: return false
-        if (!targetCanonical.startsWith(pdirCanonical + File.separator)) return false
-        val deleted = target.delete()
-        if (deleted) {
+        if (plugin.source != "imported" && plugin.source != "user") return false
+        var deletedAny = false
+
+        val installedCanon = installedRoot(context).canonicalPath
+        if (plugin.installDir.isNotBlank()) {
+            val dir = File(plugin.installDir)
+            val dirCanon = runCatching { dir.canonicalPath }.getOrNull()
+            if (dirCanon != null && dirCanon.startsWith(installedCanon + File.separator)) {
+                deletedAny = dir.deleteRecursively() || !dir.exists()
+            }
+        }
+
+        val currentEntries = PluginRegistryStore.load(registryFile(context))
+        val nextEntries = currentEntries.filterNot { it.id.equals(plugin.pluginId, ignoreCase = true) }
+        if (nextEntries.size != currentEntries.size) {
+            PluginRegistryStore.save(registryFile(context), nextEntries)
+            deletedAny = true
+        }
+
+        // Legacy flat .so cleanup
+        if (plugin.path.isNotBlank()) {
+            val legacyCanon = pluginsDir(context).canonicalPath
+            val target = File(plugin.path)
+            val targetCanon = runCatching { target.canonicalPath }.getOrNull()
+            if (targetCanon != null && targetCanon.startsWith(legacyCanon + File.separator) && target.isFile) {
+                deletedAny = target.delete() || deletedAny
+            }
+        }
+
+        if (deletedAny) {
             ensureSandboxReady(context)
         }
-        return deleted
+        return deletedAny
     }
 
     fun removePluginByName(context: Context, name: String): Result<PluginInfo> = runCatching {
@@ -330,6 +774,6 @@ object PluginManager {
             "Plugin '${matched.moduleName}' (source=${matched.source}) cannot be removed"
         }
         check(removePlugin(context, matched)) { "Failed to delete plugin '${matched.moduleName}'" }
-        matched.copy(installed = false, loaded = false, available = false, source = "none", path = "")
+        matched.copy(installed = false, loaded = false, available = false, source = "none", path = "", installDir = "")
     }
 }

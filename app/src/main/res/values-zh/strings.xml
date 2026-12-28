@@ -625,6 +625,13 @@
     <string name="plugins_other_empty">暂未检测到其它运行时或自定义 .so 插件。</string>
     <string name="plugins_emu_fallback_desc">基于 Unicorn 的 ARM64 离线 .so 模拟插件（支持 loadElf / stubImport / uc:call），免注入直接运行。</string>
     <string name="plugins_open_url_fail">无法打开浏览器链接</string>
+    <string name="plugins_status_disabled">已禁用</string>
+    <string name="plugins_enabled_toast">已启用插件：%1$s</string>
+    <string name="plugins_disabled_toast">已禁用插件：%1$s</string>
+    <string name="plugins_toggle_fail">切换插件状态失败</string>
+    <string name="plugins_kind_native">原生</string>
+    <string name="plugins_kind_lua">纯 Lua</string>
+    <string name="plugins_kind_hybrid">混合</string>
     <string name="editor_customize_symbol_bar">自定义符号栏</string>
     <string name="symbol_bar_title">快捷功能栏</string>
     <string name="symbol_bar_more">更多操作</string>

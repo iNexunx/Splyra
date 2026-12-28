@@ -45,6 +45,9 @@ object HostSandboxNative {
     external fun nativeProbePluginSo(soPath: String): String
 
     @JvmStatic
+    external fun nativeSyncPluginManifests(manifestsJson: String): Boolean
+
+    @JvmStatic
     external fun nativeCheckLuaSyntax(codeUtf8: ByteArray): ByteArray?
 
     @JvmStatic

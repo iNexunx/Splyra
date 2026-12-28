@@ -55,6 +55,7 @@ import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.HorizontalDivider
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.SmallTitle
+import top.yukonga.miuix.kmp.basic.Switch
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.icon.MiuixIcons
@@ -146,6 +147,25 @@ fun PluginsScreen(
         }
     }
 
+    fun togglePluginEnabled(plugin: PluginInfo, enabled: Boolean) {
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                PluginManager.setPluginEnabled(context, plugin.pluginId, enabled)
+            }
+            res.onSuccess { updated ->
+                refreshPlugins()
+                toast.info(
+                    context.getString(
+                        if (enabled) R.string.plugins_enabled_toast else R.string.plugins_disabled_toast,
+                        updated.name.ifBlank { updated.moduleName },
+                    ),
+                )
+            }.onFailure { err ->
+                toast.error(err.message ?: context.getString(R.string.plugins_toggle_fail))
+            }
+        }
+    }
+
     BackHandler(enabled = enableBackHandler) {
         onBack()
     }
@@ -158,12 +178,14 @@ fun PluginsScreen(
     val catalogEntries = PluginManager.OFFICIAL_CATALOG.map { spec ->
         val runtimeInfo = plugins.firstOrNull {
             it.moduleName.equals(spec.moduleName, ignoreCase = true) ||
-                it.pluginId.equals(spec.pluginId, ignoreCase = true)
+                it.pluginId.equals(spec.pluginId, ignoreCase = true) ||
+                it.pluginId.equals("dev.splyra.${spec.alias}", ignoreCase = true) ||
+                it.repository.equals(spec.repo, ignoreCase = true)
         }
         spec to runtimeInfo
     }
-    val officialModulesLower = PluginManager.OFFICIAL_CATALOG.map { it.moduleName.lowercase() }.toSet()
-    val otherPlugins = plugins.filter { it.moduleName.lowercase() !in officialModulesLower }
+    val matchedKeys = catalogEntries.mapNotNull { (_, info) -> info?.let { "${it.pluginId}:${it.moduleName}" } }.toSet()
+    val otherPlugins = plugins.filter { "${it.pluginId}:${it.moduleName}" !in matchedKeys }
 
     SplyraFrostedSubpageScaffold(
         title = stringResource(R.string.plugins_page_title),
@@ -276,6 +298,9 @@ fun PluginsScreen(
                         plugin = runtimeInfo,
                         onOpenReleases = { openReleasesUrl(spec.releasesUrl) },
                         onImport = { launchImportPicker() },
+                        onToggleEnabled = { checked ->
+                            if (runtimeInfo != null) togglePluginEnabled(runtimeInfo, checked)
+                        },
                         onRemove = {
                             if (runtimeInfo != null) {
                                 removePlugin(runtimeInfo)
@@ -304,10 +329,11 @@ fun PluginsScreen(
                         }
                     }
                 } else {
-                    items(otherPlugins, key = { "other_${it.moduleName}_${it.path}" }) { plugin ->
+                    items(otherPlugins, key = { "other_${it.pluginId}_${it.moduleName}_${it.path}" }) { plugin ->
                         RuntimePluginCard(
                             plugin = plugin,
                             onImport = { launchImportPicker() },
+                            onToggleEnabled = { checked -> togglePluginEnabled(plugin, checked) },
                             onRemove = { removePlugin(plugin) },
                         )
                     }
@@ -317,27 +343,48 @@ fun PluginsScreen(
     }
 
 @Composable
+private fun pluginKindLabel(kind: String): String = when (kind.lowercase()) {
+    "lua" -> stringResource(R.string.plugins_kind_lua)
+    "hybrid" -> stringResource(R.string.plugins_kind_hybrid)
+    else -> stringResource(R.string.plugins_kind_native)
+}
+
+@Composable
 private fun OfficialPluginCard(
     spec: OfficialPluginSpec,
     plugin: PluginInfo?,
     onOpenReleases: () -> Unit,
     onImport: () -> Unit,
+    onToggleEnabled: (Boolean) -> Unit,
     onRemove: () -> Unit,
 ) {
     val colors = MiuixTheme.colorScheme
     val installed = plugin?.installed == true
     val loaded = plugin?.loaded == true
+    val enabled = plugin?.enabled != false
     val canRemove = installed && (plugin.source == "imported" || plugin.source == "user")
     val statusLabel = when {
+        installed && !enabled -> stringResource(R.string.plugins_status_disabled)
         loaded -> stringResource(R.string.settings_plugins_loaded)
         installed -> stringResource(R.string.settings_plugins_installed)
         else -> stringResource(R.string.settings_plugins_not_installed)
     }
-    val statusBg = if (installed) colors.primary.copy(alpha = 0.14f) else colors.onSurface.copy(alpha = 0.08f)
-    val statusFg = if (installed) colors.primary else colors.onSurfaceVariantSummary
+    val statusBg = when {
+        installed && !enabled -> colors.onSurface.copy(alpha = 0.08f)
+        installed -> colors.primary.copy(alpha = 0.14f)
+        else -> colors.onSurface.copy(alpha = 0.08f)
+    }
+    val statusFg = if (installed && enabled) colors.primary else colors.onSurfaceVariantSummary
     val versionStr = plugin?.version?.takeIf { it.isNotBlank() }?.let { "v$it" } ?: "—"
     val description = plugin?.description?.takeIf { it.isNotBlank() }
         ?: stringResource(R.string.plugins_emu_fallback_desc)
+    val metaLine = buildList {
+        add(plugin?.repository?.ifBlank { spec.repo } ?: spec.repo)
+        add(versionStr)
+        if (plugin != null && plugin.installed) add(pluginKindLabel(plugin.kind))
+        add("ABI v${plugin?.abiVersion ?: 1}")
+        add(plugin?.license?.ifBlank { spec.license } ?: spec.license)
+    }.joinToString(" · ")
 
     Card(
         modifier = Modifier
@@ -355,7 +402,7 @@ private fun OfficialPluginCard(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "${spec.moduleName} (${spec.pluginId})",
+                        text = "${spec.moduleName} (${plugin?.pluginId?.ifBlank { spec.pluginId } ?: spec.pluginId})",
                         fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = colors.onSurface,
@@ -363,7 +410,7 @@ private fun OfficialPluginCard(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = "${spec.repo} · $versionStr · ABI v${plugin?.abiVersion ?: 1} · ${spec.license}",
+                        text = metaLine,
                         fontSize = 11.sp,
                         color = colors.onSurfaceVariantSummary,
                     )
@@ -379,6 +426,12 @@ private fun OfficialPluginCard(
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Medium,
                         color = statusFg,
+                    )
+                }
+                if (installed && plugin.hasManifest) {
+                    Switch(
+                        checked = enabled,
+                        onCheckedChange = onToggleEnabled,
                     )
                 }
             }
@@ -457,18 +510,28 @@ private fun OfficialPluginCard(
 private fun RuntimePluginCard(
     plugin: PluginInfo,
     onImport: () -> Unit,
+    onToggleEnabled: (Boolean) -> Unit,
     onRemove: () -> Unit,
 ) {
     val colors = MiuixTheme.colorScheme
     val canRemove = plugin.installed && (plugin.source == "imported" || plugin.source == "user")
     val statusLabel = when {
+        plugin.installed && !plugin.enabled -> stringResource(R.string.plugins_status_disabled)
         plugin.loaded -> stringResource(R.string.settings_plugins_loaded)
         plugin.installed -> stringResource(R.string.settings_plugins_installed)
         else -> stringResource(R.string.settings_plugins_not_installed)
     }
-    val statusBg = if (plugin.installed) colors.primary.copy(alpha = 0.14f) else colors.onSurface.copy(alpha = 0.08f)
-    val statusFg = if (plugin.installed) colors.primary else colors.onSurfaceVariantSummary
+    val statusBg = if (plugin.installed && plugin.enabled) colors.primary.copy(alpha = 0.14f) else colors.onSurface.copy(alpha = 0.08f)
+    val statusFg = if (plugin.installed && plugin.enabled) colors.primary else colors.onSurfaceVariantSummary
     val versionStr = plugin.version.takeIf { it.isNotBlank() }?.let { "v$it" } ?: "—"
+    val metaLine = buildList {
+        add(versionStr)
+        add(pluginKindLabel(plugin.kind))
+        if (plugin.kind != "lua") add("ABI v${plugin.abiVersion}")
+        if (plugin.author.isNotBlank()) add(plugin.author)
+        if (plugin.license.isNotBlank()) add(plugin.license)
+        if (plugin.source.isNotBlank() && plugin.source != "none") add(plugin.source)
+    }.joinToString(" · ")
 
     Card(
         modifier = Modifier
@@ -486,7 +549,11 @@ private fun RuntimePluginCard(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "${plugin.moduleName} (${plugin.pluginId})",
+                        text = if (plugin.name.isNotBlank() && plugin.name != plugin.moduleName) {
+                            "${plugin.name} · ${plugin.moduleName}"
+                        } else {
+                            "${plugin.moduleName} (${plugin.pluginId})"
+                        },
                         fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = colors.onSurface,
@@ -494,8 +561,7 @@ private fun RuntimePluginCard(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = "$versionStr · ABI v${plugin.abiVersion}" +
-                            (if (plugin.source.isNotBlank()) " · ${plugin.source}" else ""),
+                        text = metaLine,
                         fontSize = 11.sp,
                         color = colors.onSurfaceVariantSummary,
                     )
@@ -511,6 +577,12 @@ private fun RuntimePluginCard(
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Medium,
                         color = statusFg,
+                    )
+                }
+                if (plugin.installed && plugin.hasManifest) {
+                    Switch(
+                        checked = plugin.enabled,
+                        onCheckedChange = onToggleEnabled,
                     )
                 }
             }

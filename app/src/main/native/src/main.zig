@@ -1137,6 +1137,25 @@ fn hostSandboxNativeProbePluginSo(
     return newOwnedJsonJString(env, json);
 }
 
+fn hostSandboxNativeSyncPluginManifests(
+    env: [*c]jni.JNIEnv,
+    cls: jni.jclass,
+    j_json: jni.jstring,
+) callconv(.c) jni.jboolean {
+    _ = cls;
+    if (j_json == null) return 0;
+    const c_json = env.*.*.GetStringUTFChars.?(env, j_json, null) orelse return 0;
+    defer env.*.*.ReleaseStringUTFChars.?(env, j_json, c_json);
+    const json_slice = std.mem.span(@as([*:0]const u8, @ptrCast(c_json)));
+    plugin_loader.syncManifestsJson(json_slice);
+    lua_engine.lock();
+    defer lua_engine.unlock();
+    if (lua_engine.getState()) |L| {
+        plugin_loader.refreshLuaPreloads(L);
+    }
+    return 1;
+}
+
 var g_syntax_check_lock: sync.SpinLock = .{};
 var g_syntax_check_L: ?*lua.lua_State = null;
 
@@ -1507,6 +1526,11 @@ const host_sandbox_methods = [_]jni.JNINativeMethod{
         .name = "nativeProbePluginSo",
         .signature = "(Ljava/lang/String;)Ljava/lang/String;",
         .fnPtr = @ptrCast(@constCast(&hostSandboxNativeProbePluginSo)),
+    },
+    .{
+        .name = "nativeSyncPluginManifests",
+        .signature = "(Ljava/lang/String;)Z",
+        .fnPtr = @ptrCast(@constCast(&hostSandboxNativeSyncPluginManifests)),
     },
     .{
         .name = "nativeCheckLuaSyntax",

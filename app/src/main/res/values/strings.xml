@@ -625,6 +625,13 @@
     <string name="plugins_other_empty">No other runtime or custom plugins detected.</string>
     <string name="plugins_emu_fallback_desc">Unicorn ARM64 offline .so emulator plugin (loadElf / stubImport / uc:call) without target app injection.</string>
     <string name="plugins_open_url_fail">Unable to open browser link</string>
+    <string name="plugins_status_disabled">Disabled</string>
+    <string name="plugins_enabled_toast">Plugin enabled: %1$s</string>
+    <string name="plugins_disabled_toast">Plugin disabled: %1$s</string>
+    <string name="plugins_toggle_fail">Failed to update plugin state</string>
+    <string name="plugins_kind_native">Native</string>
+    <string name="plugins_kind_lua">Pure Lua</string>
+    <string name="plugins_kind_hybrid">Hybrid</string>
     <string name="editor_customize_symbol_bar">Customize Symbol Bar</string>
     <string name="symbol_bar_title">Quick Symbol Bar</string>
     <string name="symbol_bar_more">More options</string>
