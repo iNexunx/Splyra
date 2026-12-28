@@ -51,6 +51,8 @@
     <string name="settings_push_channel_switched">Delivery channel switched to \"%1$s\"</string>
     <string name="settings_media_auth_title">Android/media access</string>
     <string name="settings_media_auth_granted">Granted: %1$s</string>
+    <string name="settings_media_auth_granted_short">Authorized</string>
+    <string name="settings_media_auth_missing_short">Not granted</string>
     <string name="settings_media_auth_missing">Not granted; rootless script delivery and session log reading depend on this directory</string>
     <string name="settings_media_auth_grant">Grant directory</string>
     <string name="settings_media_auth_regrant">Re-grant</string>
@@ -63,14 +65,17 @@
     <string name="settings_root_probing">Probing su access…</string>
     <string name="settings_root_title">Root access check</string>
     <string name="settings_root_granted">Granted: %1$s</string>
+    <string name="settings_root_granted_short">Granted</string>
     <string name="settings_root_hint">Tap to probe su permission and unlock force-stop / system restart</string>
+    <string name="settings_root_hint_short">Not granted · tap to check</string>
     <string name="settings_shizuku_title">Shizuku support</string>
-    <string name="settings_shizuku_summary">Coming soon; rootless force-stop of the target app</string>
+    <string name="settings_shizuku_summary">Coming soon</string>
     <string name="settings_kpm_title">Kernel Bridge (KPM)</string>
-    <string name="settings_kpm_need_root">Enable Root run mode above to detect and auto-inject splyra_bridge.kpm tokens</string>
+    <string name="settings_kpm_need_root">Requires Root mode</string>
     <string name="settings_kpm_probing">Probing splyra_bridge.kpm…</string>
     <string name="settings_kpm_loaded">Loaded v%1$s · kpver=%2$s · sessions=%3$d · rules=%4$d · hits=%5$d</string>
-    <string name="settings_kpm_not_loaded">Not loaded. Download splyra_bridge.kpm from GitHub Releases and load it in APatch Manager (auto-start supported).</string>
+    <string name="settings_kpm_loaded_short">v%1$s · %2$d sessions · %3$d rules</string>
+    <string name="settings_kpm_not_loaded">Not loaded</string>
     <string name="settings_kpm_refresh">Refresh</string>
     <string name="settings_kpm_clear">Clear sessions</string>
     <string name="settings_kpm_cleared">Cleared all KPM sessions and rules</string>
@@ -145,7 +150,7 @@
     <string name="home_remote_unbound">XposedService not connected (enable the module in the framework)</string>
     <string name="home_remote_supported">Supported (%1$d remote files)</string>
     <string name="home_remote_unsupported">This framework does not support RemoteFile; falling back to Android/media</string>
-    <string name="home_tier2_title">Tier 2 · Android/media rootless (SAF)</string>
+    <string name="home_tier2_title">Android/media Rootless (SAF)</string>
     <string name="home_tier2_granted">Granted: %1$s</string>
     <string name="home_tier2_missing">Not granted (grant Android/media once to write scripts and read logs without root)</string>
     <string name="home_tier2_grant">Grant Android/media</string>
@@ -673,6 +678,22 @@
     <string name="plugins_uipage_output">Console Output</string>
     <string name="plugins_uipage_empty">Page returned no content.</string>
     <string name="plugins_uipage_rerun">Reload</string>
+    <string name="plugins_detail_high_risk_perms">High-Risk Permissions</string>
+    <string name="plugins_detail_helpers">Auxiliary Helpers</string>
+    <string name="plugins_helper_start">Start</string>
+    <string name="plugins_helper_stop">Stop</string>
+    <string name="plugins_helper_running">Running (pid=%1$d)</string>
+    <string name="plugins_helper_stopped">Stopped</string>
+    <string name="plugins_helper_started_toast">Helper started: %1$s</string>
+    <string name="plugins_helper_stopped_toast">Helper stopped: %1$s</string>
+    <string name="plugins_perm_granted_toast">Granted %1$s</string>
+    <string name="plugins_perm_revoked_toast">Revoked %1$s</string>
+    <string name="plugins_empty_title">No plugins installed</string>
+    <string name="plugins_empty_hint">Tap + in the bottom-right corner to import a .zip or .so plugin package.</string>
+    <string name="plugins_installed_count_subtitle">%1$d installed</string>
+    <string name="plugins_host_root_ready">Host Root ready</string>
+    <string name="plugins_host_root_missing">Host app has no Root access. Grant Splyra in KernelSU / Magisk.</string>
+    <string name="plugins_host_root_recheck">Recheck</string>
     <string name="editor_customize_symbol_bar">Customize Symbol Bar</string>
     <string name="symbol_bar_title">Quick Symbol Bar</string>
     <string name="symbol_bar_more">More options</string>

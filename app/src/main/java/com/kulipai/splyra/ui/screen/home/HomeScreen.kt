@@ -521,7 +521,7 @@ private fun HeroActivationCard(
             contentColor = colors.onTertiaryContainer
             statusIcon = MiuixIcons.Unlock
             title = stringResource(R.string.home_badge_saf_ready)
-            badge = "SAF Tier 2"
+            badge = "SAF"
             subtitle = stringResource(R.string.home_badge_saf_ready_subtitle)
         }
 
@@ -550,19 +550,22 @@ private fun HeroActivationCard(
         onClick = onClick,
     ) {
         Box(modifier = Modifier.fillMaxWidth()) {
-            // KernelSU-style decorative background watermark icon
-            Icon(
-                imageVector = statusIcon,
-                contentDescription = null,
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .offset(x = 18.dp, y = 22.dp)
-                    .size(108.dp),
-                tint = contentColor.copy(alpha = 0.14f),
-            )
+            // Decorative background watermark icon isolated in matchParentSize so it never inflates card height
+            Box(modifier = Modifier.matchParentSize()) {
+                Icon(
+                    imageVector = statusIcon,
+                    contentDescription = null,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .offset(x = 14.dp, y = 16.dp)
+                        .size(92.dp),
+                    tint = contentColor.copy(alpha = 0.14f),
+                )
+            }
 
             Row(
                 modifier = Modifier
+                    .align(Alignment.CenterStart)
                     .fillMaxWidth()
                     .padding(horizontal = 20.dp, vertical = 20.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -727,7 +730,7 @@ private fun TransportCard(
         cornerRadius = 18.dp,
     ) {
         BasicComponent(
-            title = "Tier 1 · LibXposed RemoteFile",
+            title = "LibXposed RemoteFile",
             summary = when {
                 !snapshot.bound -> stringResource(R.string.home_remote_unbound)
                 snapshot.hasRemote -> stringResource(R.string.home_remote_supported, snapshot.remoteFileCount ?: 0)

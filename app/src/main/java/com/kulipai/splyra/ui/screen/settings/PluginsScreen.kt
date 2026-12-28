@@ -17,12 +17,15 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
@@ -36,23 +39,26 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.kulipai.splyra.R
 import com.kulipai.splyra.runtime.HostSandboxRunner
-import com.kulipai.splyra.runtime.OfficialPluginSpec
-import com.kulipai.splyra.runtime.PluginConfigField
 import com.kulipai.splyra.runtime.PluginConfigStore
+import com.kulipai.splyra.runtime.PluginHelperManager
 import com.kulipai.splyra.runtime.PluginInfo
 import com.kulipai.splyra.runtime.PluginManager
+import com.kulipai.splyra.runtime.PluginManifestParser
 import com.kulipai.splyra.runtime.PluginUiPageContribution
 import com.kulipai.splyra.runtime.PluginUpdateChecker
 import com.kulipai.splyra.runtime.PluginUpdateResult
+import com.kulipai.splyra.runtime.RootAppController
 import com.kulipai.splyra.ui.components.LocalSplyraToast
 import com.kulipai.splyra.ui.components.SplyraFrostedSubpageScaffold
 import com.kulipai.splyra.ui.components.SplyraSheet
@@ -60,8 +66,6 @@ import com.kulipai.splyra.ui.components.SplyraSheetCard
 import com.kulipai.splyra.ui.components.SplyraSheetPickerRow
 import com.kulipai.splyra.ui.components.liquid.LiquidIconButton
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -76,6 +80,8 @@ import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.basic.TextField
 import top.yukonga.miuix.kmp.icon.MiuixIcons
+import top.yukonga.miuix.kmp.icon.extended.Add
+import top.yukonga.miuix.kmp.icon.extended.Delete
 import top.yukonga.miuix.kmp.icon.extended.Refresh
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import java.io.File
@@ -239,71 +245,6 @@ fun PluginsScreen(
         }
     }
 
-    fun checkAllUpdates() {
-        if (checkingUpdates) return
-        data class CheckTarget(val id: String, val repo: String, val version: String, val pattern: String)
-        val targets = linkedMapOf<String, CheckTarget>()
-        for (spec in PluginManager.OFFICIAL_CATALOG) {
-            val installed = plugins.firstOrNull {
-                it.moduleName.equals(spec.moduleName, ignoreCase = true) ||
-                    it.pluginId.equals(spec.pluginId, ignoreCase = true) ||
-                    it.pluginId.equals("dev.splyra.${spec.alias}", ignoreCase = true) ||
-                    it.repository.equals(spec.repo, ignoreCase = true)
-            }
-            val key = (installed?.pluginId ?: spec.pluginId).lowercase()
-            val repo = installed?.update?.repo?.ifBlank { installed.repository }?.ifBlank { spec.repo } ?: spec.repo
-            targets[key] = CheckTarget(
-                id = installed?.pluginId ?: spec.pluginId,
-                repo = repo,
-                version = installed?.version.orEmpty(),
-                pattern = installed?.update?.assetPattern.orEmpty(),
-            )
-        }
-        for (p in plugins) {
-            if (!p.installed) continue
-            val repo = p.update.repo.ifBlank { p.repository }
-            if ('/' !in repo) continue
-            val key = p.pluginId.lowercase()
-            if (key !in targets) {
-                targets[key] = CheckTarget(p.pluginId, repo, p.version, p.update.assetPattern)
-            }
-        }
-        if (targets.isEmpty()) {
-            toast.info(context.getString(R.string.plugins_updates_none))
-            return
-        }
-        checkingUpdates = true
-        scope.launch {
-            val results = withContext(Dispatchers.IO) {
-                targets.values.map { target ->
-                    async {
-                        target.id.lowercase() to PluginUpdateChecker.checkGitHubRelease(
-                            pluginId = target.id,
-                            repo = target.repo,
-                            currentVersion = target.version,
-                            assetPattern = target.pattern,
-                        )
-                    }
-                }.awaitAll()
-            }
-            val merged = LinkedHashMap(updateResults)
-            var foundCount = 0
-            var firstErr = ""
-            for ((key, r) in results) {
-                merged[key] = r
-                if (r.hasUpdate) foundCount++
-                if (firstErr.isEmpty() && r.error.isNotBlank()) firstErr = r.error
-            }
-            updateResults = merged
-            checkingUpdates = false
-            when {
-                foundCount > 0 -> toast.info(context.getString(R.string.plugins_updates_found, foundCount))
-                firstErr.isNotBlank() -> toast.error(context.getString(R.string.plugins_updates_error, firstErr))
-                else -> toast.success(context.getString(R.string.plugins_updates_none))
-            }
-        }
-    }
-
     fun installUpdate(update: PluginUpdateResult) {
         if (updatingPluginId != null) return
         if (update.downloadUrl.isBlank()) {
@@ -347,23 +288,23 @@ fun PluginsScreen(
 
     val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val toolbarButtonFill = colors.onSurface.copy(alpha = 0.06f)
-    val primaryAbi = remember { PluginManager.primaryAbi() }
-    val installedCount = plugins.count { it.installed }
-
-    val catalogEntries = PluginManager.OFFICIAL_CATALOG.map { spec ->
-        val runtimeInfo = plugins.firstOrNull {
-            it.moduleName.equals(spec.moduleName, ignoreCase = true) ||
-                it.pluginId.equals(spec.pluginId, ignoreCase = true) ||
-                it.pluginId.equals("dev.splyra.${spec.alias}", ignoreCase = true) ||
-                it.repository.equals(spec.repo, ignoreCase = true)
-        }
-        spec to runtimeInfo
+    val installedPlugins = remember(plugins) {
+        plugins
+            .filter { it.installed }
+            .sortedWith(
+                compareByDescending<PluginInfo> { it.enabled }
+                    .thenBy { it.name.ifBlank { it.moduleName }.lowercase() },
+            )
     }
-    val matchedKeys = catalogEntries.mapNotNull { (_, info) -> info?.let { "${it.pluginId}:${it.moduleName}" } }.toSet()
-    val otherPlugins = plugins.filter { "${it.pluginId}:${it.moduleName}" !in matchedKeys }
+    val subtitle = if (installedPlugins.isNotEmpty()) {
+        stringResource(R.string.plugins_installed_count_subtitle, installedPlugins.size)
+    } else {
+        null
+    }
 
     SplyraFrostedSubpageScaffold(
         title = stringResource(R.string.plugins_page_title),
+        subtitle = subtitle,
         onBack = onBack,
         backContentDescription = stringResource(R.string.about_back),
         actions = { kyantBackdrop ->
@@ -382,149 +323,88 @@ fun PluginsScreen(
                 )
             }
         },
-    ) { topBarPadding ->
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(top = topBarPadding + 8.dp, bottom = navBarBottom + 24.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            item(key = "overview") {
-                Card(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp),
-                ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Column(
-                                modifier = Modifier.weight(1f),
-                                verticalArrangement = Arrangement.spacedBy(2.dp),
-                            ) {
-                                Text(
-                                    text = stringResource(R.string.plugins_overview_title),
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = colors.onSurface,
-                                )
-                                Text(
-                                    text = stringResource(
-                                        R.string.plugins_overview_meta,
-                                        primaryAbi,
-                                        installedCount,
-                                    ),
-                                    fontSize = 12.sp,
-                                    color = colors.onSurfaceVariantSummary,
-                                )
-                            }
-                        }
-                        Text(
-                            text = stringResource(R.string.settings_plugins_dialog_summary),
-                            fontSize = 12.sp,
-                            color = colors.onSurfaceVariantSummary,
-                        )
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(colors.surfaceContainer)
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                        ) {
-                            Text(
-                                text = stringResource(R.string.plugins_cli_hint),
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace,
-                                color = colors.onSurfaceVariantSummary,
-                            )
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            TextButton(
-                                text = stringResource(R.string.plugins_import_action),
-                                onClick = { launchImportPicker() },
-                                colors = ButtonDefaults.textButtonColorsPrimary(),
-                                modifier = Modifier.weight(1f),
-                            )
-                            TextButton(
-                                text = stringResource(
-                                    if (checkingUpdates) R.string.plugins_checking_updates else R.string.plugins_check_updates,
-                                ),
-                                onClick = { checkAllUpdates() },
-                                enabled = !checkingUpdates,
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                    }
-                }
-            }
-
-            item(key = "sec_official") {
-                SmallTitle(text = stringResource(R.string.plugins_section_official))
-            }
-
-            items(catalogEntries, key = { "official_${it.first.moduleName}" }) { (spec, runtimeInfo) ->
-                val updKey = (runtimeInfo?.pluginId ?: spec.pluginId).lowercase()
-                val updateInfo = updateResults[updKey]
-                val isUpdating = updatingPluginId == updKey
-                OfficialPluginCard(
-                    spec = spec,
-                    plugin = runtimeInfo,
-                    updateResult = updateInfo,
-                    isUpdating = isUpdating,
-                    onOpenDetails = {
-                        if (runtimeInfo != null) selectedDetailPlugin = runtimeInfo
-                    },
-                    onOpenReleases = { openReleasesUrl(updateInfo?.releaseUrl?.ifBlank { spec.releasesUrl } ?: spec.releasesUrl) },
-                    onUpdate = { if (updateInfo != null) installUpdate(updateInfo) },
-                    onImport = { launchImportPicker() },
-                    onToggleEnabled = { checked ->
-                        if (runtimeInfo != null) togglePluginEnabled(runtimeInfo, checked)
-                    },
-                    onRemove = {
-                        if (runtimeInfo != null) removePlugin(runtimeInfo)
-                    },
+        overlayContent = {
+            // KernelSU-style floating + action button to import / overwrite .zip or .so plugins
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .navigationBarsPadding()
+                    .padding(end = 20.dp, bottom = 20.dp)
+                    .size(56.dp)
+                    .shadow(elevation = 6.dp, shape = CircleShape)
+                    .clip(CircleShape)
+                    .background(colors.primary)
+                    .clickable(onClick = { launchImportPicker() }),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = MiuixIcons.Add,
+                    contentDescription = stringResource(R.string.plugins_import_action),
+                    modifier = Modifier.size(26.dp),
+                    tint = colors.onPrimary,
                 )
             }
-
-            item(key = "sec_runtime") {
-                SmallTitle(text = stringResource(R.string.plugins_section_other))
-            }
-
-            if (otherPlugins.isEmpty()) {
-                item(key = "other_empty") {
-                    Card(
+        },
+    ) { topBarPadding ->
+        if (installedPlugins.isEmpty() && !isLoading) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(top = topBarPadding, bottom = navBarBottom + 88.dp, start = 32.dp, end = 32.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp),
+                            .size(56.dp)
+                            .clip(CircleShape)
+                            .background(colors.onSurface.copy(alpha = 0.06f)),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        Text(
-                            text = stringResource(R.string.plugins_other_empty),
-                            fontSize = 13.sp,
-                            color = colors.onSurfaceVariantSummary,
-                            modifier = Modifier.padding(16.dp),
+                        Icon(
+                            imageVector = MiuixIcons.Add,
+                            contentDescription = null,
+                            modifier = Modifier.size(24.dp),
+                            tint = colors.onSurfaceVariantSummary,
                         )
                     }
+                    Text(
+                        text = stringResource(R.string.plugins_empty_title),
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.onSurface,
+                    )
+                    Text(
+                        text = stringResource(R.string.plugins_empty_hint),
+                        fontSize = 13.sp,
+                        color = colors.onSurfaceVariantSummary,
+                        textAlign = TextAlign.Center,
+                    )
                 }
-            } else {
-                items(otherPlugins, key = { "other_${it.pluginId}_${it.moduleName}_${it.path}" }) { plugin ->
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(top = topBarPadding + 8.dp, bottom = navBarBottom + 96.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                items(
+                    items = installedPlugins,
+                    key = { "${it.pluginId}_${it.moduleName}_${it.path}" },
+                ) { plugin ->
                     val updKey = plugin.pluginId.lowercase()
                     val updateInfo = updateResults[updKey]
                     val isUpdating = updatingPluginId == updKey
-                    RuntimePluginCard(
+                    PluginCard(
                         plugin = plugin,
                         updateResult = updateInfo,
                         isUpdating = isUpdating,
                         onOpenDetails = { selectedDetailPlugin = plugin },
+                        onOpenUiPage = { page -> activeUiPage = plugin to page },
                         onUpdate = { if (updateInfo != null) installUpdate(updateInfo) },
-                        onImport = { launchImportPicker() },
                         onToggleEnabled = { checked -> togglePluginEnabled(plugin, checked) },
                         onRemove = { removePlugin(plugin) },
                     )
@@ -552,6 +432,7 @@ fun PluginsScreen(
             },
             onOpenReleases = { url -> openReleasesUrl(url) },
             onOpenUiPage = { page -> activeUiPage = detail to page },
+            onChanged = { refreshPlugins() },
         )
     }
 
@@ -591,236 +472,63 @@ private fun PluginCapabilityChip(label: String, highlighted: Boolean = false) {
 }
 
 @Composable
-private fun OfficialPluginCard(
-    spec: OfficialPluginSpec,
-    plugin: PluginInfo?,
-    updateResult: PluginUpdateResult?,
-    isUpdating: Boolean,
-    onOpenDetails: () -> Unit,
-    onOpenReleases: () -> Unit,
-    onUpdate: () -> Unit,
-    onImport: () -> Unit,
-    onToggleEnabled: (Boolean) -> Unit,
-    onRemove: () -> Unit,
+private fun CompactActionPill(
+    label: String,
+    primary: Boolean = false,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
 ) {
     val colors = MiuixTheme.colorScheme
-    val installed = plugin?.installed == true
-    val loaded = plugin?.loaded == true
-    val enabled = plugin?.enabled != false
-    val canRemove = installed && (plugin.source == "imported" || plugin.source == "user")
-    val hasUpdate = installed && updateResult?.hasUpdate == true
-    val statusLabel = when {
-        installed && !enabled -> stringResource(R.string.plugins_status_disabled)
-        loaded -> stringResource(R.string.settings_plugins_loaded)
-        installed -> stringResource(R.string.settings_plugins_installed)
-        else -> stringResource(R.string.settings_plugins_not_installed)
+    val bg = when {
+        primary -> colors.primary.copy(alpha = if (enabled) 0.14f else 0.06f)
+        else -> colors.onSurface.copy(alpha = if (enabled) 0.07f else 0.04f)
     }
-    val statusBg = when {
-        installed && !enabled -> colors.onSurface.copy(alpha = 0.08f)
-        installed -> colors.primary.copy(alpha = 0.14f)
-        else -> colors.onSurface.copy(alpha = 0.08f)
+    val fg = when {
+        !enabled -> colors.onSurfaceVariantSummary.copy(alpha = 0.5f)
+        primary -> colors.primary
+        else -> colors.onSurface
     }
-    val statusFg = if (installed && enabled) colors.primary else colors.onSurfaceVariantSummary
-    val versionStr = plugin?.version?.takeIf { it.isNotBlank() }?.let { "v$it" } ?: "—"
-    val description = plugin?.description?.takeIf { it.isNotBlank() }
-        ?: stringResource(R.string.plugins_emu_fallback_desc)
-    val metaLine = buildList {
-        add(plugin?.repository?.ifBlank { spec.repo } ?: spec.repo)
-        add(versionStr)
-        if (plugin != null && plugin.installed) add(pluginKindLabel(plugin.kind))
-        add("ABI v${plugin?.abiVersion ?: 1}")
-        add(plugin?.license?.ifBlank { spec.license } ?: spec.license)
-    }.joinToString(" · ")
-
-    Card(
+    Box(
         modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 12.dp)
-            .then(if (installed) Modifier.clickable(onClick = onOpenDetails) else Modifier),
+            .height(30.dp)
+            .clip(RoundedCornerShape(999.dp))
+            .background(bg)
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 11.dp),
+        contentAlignment = Alignment.Center,
     ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "${spec.moduleName} (${plugin?.pluginId?.ifBlank { spec.pluginId } ?: spec.pluginId})",
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = colors.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = metaLine,
-                        fontSize = 11.sp,
-                        color = colors.onSurfaceVariantSummary,
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(statusBg)
-                        .padding(horizontal = 10.dp, vertical = 4.dp),
-                ) {
-                    Text(
-                        text = statusLabel,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = statusFg,
-                    )
-                }
-                if (installed && plugin.hasManifest) {
-                    Switch(
-                        checked = enabled,
-                        onCheckedChange = onToggleEnabled,
-                    )
-                }
-            }
-
-            if (hasUpdate || (plugin != null && (plugin.configFields.isNotEmpty() || plugin.uiPages.isNotEmpty()))) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (hasUpdate && updateResult != null) {
-                        PluginCapabilityChip(
-                            label = "v${plugin?.version} → v${updateResult.latestVersion}",
-                            highlighted = true,
-                        )
-                    }
-                    if (plugin != null && plugin.configFields.isNotEmpty()) {
-                        PluginCapabilityChip(stringResource(R.string.plugins_badge_config))
-                    }
-                    if (plugin != null && plugin.uiPages.isNotEmpty()) {
-                        PluginCapabilityChip(stringResource(R.string.plugins_badge_page))
-                    }
-                }
-            }
-
-            Text(
-                text = description,
-                fontSize = 13.sp,
-                color = colors.onSurfaceVariantSummary,
-            )
-
-            if (installed && plugin.path.isNotBlank()) {
-                val pathStr = plugin.path
-                val sizeLabel = remember(pathStr) {
-                    val f = File(pathStr)
-                    if (f.isFile) String.format("%.2f MB", f.length() / (1024.0 * 1024.0)) else ""
-                }
-                Text(
-                    text = listOfNotNull(
-                        plugin.source.takeIf { it.isNotBlank() },
-                        sizeLabel.takeIf { it.isNotBlank() },
-                        File(pathStr).name,
-                    ).joinToString(" · "),
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace,
-                    color = colors.onSurfaceVariantSummary,
-                )
-            }
-
-            if (!installed) {
-                Spacer(modifier = Modifier)
-            }
-
-            if (plugin != null && plugin.error.isNotBlank() && installed) {
-                Text(
-                    text = plugin.error,
-                    fontSize = 11.sp,
-                    color = colors.error,
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                if (hasUpdate) {
-                    TextButton(
-                        text = stringResource(
-                            if (isUpdating) R.string.plugins_updating else R.string.plugins_update_action,
-                        ),
-                        onClick = onUpdate,
-                        enabled = !isUpdating,
-                        colors = ButtonDefaults.textButtonColorsPrimary(),
-                        modifier = Modifier.weight(1f),
-                        minHeight = 34.dp,
-                    )
-                } else {
-                    TextButton(
-                        text = stringResource(
-                            if (installed) R.string.plugins_releases_btn else R.string.plugins_download_releases,
-                        ),
-                        onClick = onOpenReleases,
-                        colors = if (!installed) ButtonDefaults.textButtonColorsPrimary() else ButtonDefaults.textButtonColors(),
-                        modifier = Modifier.weight(1f),
-                        minHeight = 34.dp,
-                    )
-                }
-                if (installed) {
-                    TextButton(
-                        text = stringResource(R.string.plugins_details_action),
-                        onClick = onOpenDetails,
-                        colors = if (!hasUpdate) ButtonDefaults.textButtonColorsPrimary() else ButtonDefaults.textButtonColors(),
-                        modifier = Modifier.weight(1f),
-                        minHeight = 34.dp,
-                    )
-                } else {
-                    TextButton(
-                        text = stringResource(R.string.plugins_import_action),
-                        onClick = onImport,
-                        modifier = Modifier.weight(1f),
-                        minHeight = 34.dp,
-                    )
-                }
-                if (canRemove) {
-                    TextButton(
-                        text = stringResource(R.string.settings_plugins_remove),
-                        onClick = onRemove,
-                        minHeight = 34.dp,
-                    )
-                }
-            }
-        }
+        Text(
+            text = label,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            color = fg,
+            maxLines = 1,
+        )
     }
 }
 
 @Composable
-private fun RuntimePluginCard(
+private fun PluginCard(
     plugin: PluginInfo,
     updateResult: PluginUpdateResult?,
     isUpdating: Boolean,
     onOpenDetails: () -> Unit,
+    onOpenUiPage: (PluginUiPageContribution) -> Unit,
     onUpdate: () -> Unit,
-    onImport: () -> Unit,
     onToggleEnabled: (Boolean) -> Unit,
     onRemove: () -> Unit,
 ) {
     val colors = MiuixTheme.colorScheme
     val canRemove = plugin.installed && (plugin.source == "imported" || plugin.source == "user")
     val hasUpdate = plugin.installed && updateResult?.hasUpdate == true
-    val statusLabel = when {
-        plugin.installed && !plugin.enabled -> stringResource(R.string.plugins_status_disabled)
-        plugin.loaded -> stringResource(R.string.settings_plugins_loaded)
-        plugin.installed -> stringResource(R.string.settings_plugins_installed)
-        else -> stringResource(R.string.settings_plugins_not_installed)
-    }
-    val statusBg = if (plugin.installed && plugin.enabled) colors.primary.copy(alpha = 0.14f) else colors.onSurface.copy(alpha = 0.08f)
-    val statusFg = if (plugin.installed && plugin.enabled) colors.primary else colors.onSurfaceVariantSummary
     val versionStr = plugin.version.takeIf { it.isNotBlank() }?.let { "v$it" } ?: "—"
     val metaLine = buildList {
         add(versionStr)
         add(pluginKindLabel(plugin.kind))
-        if (plugin.kind != "lua") add("ABI v${plugin.abiVersion}")
         if (plugin.author.isNotBlank()) add(plugin.author)
-        if (plugin.license.isNotBlank()) add(plugin.license)
-        if (plugin.source.isNotBlank() && plugin.source != "none") add(plugin.source)
     }.joinToString(" · ")
+    val titleText = plugin.name.ifBlank { plugin.moduleName }
+    val firstUiPage = if (plugin.enabled) plugin.uiPages.firstOrNull() else null
 
     Card(
         modifier = Modifier
@@ -829,24 +537,20 @@ private fun RuntimePluginCard(
             .clickable(onClick = onOpenDetails),
     ) {
         Column(
-            modifier = Modifier.padding(16.dp),
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = if (plugin.name.isNotBlank() && plugin.name != plugin.moduleName) {
-                            "${plugin.name} · ${plugin.moduleName}"
-                        } else {
-                            "${plugin.moduleName} (${plugin.pluginId})"
-                        },
-                        fontSize = 14.sp,
+                        text = titleText,
+                        fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = colors.onSurface,
+                        color = if (plugin.enabled) colors.onSurface else colors.onSurfaceVariantSummary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -854,89 +558,89 @@ private fun RuntimePluginCard(
                         text = metaLine,
                         fontSize = 11.sp,
                         color = colors.onSurfaceVariantSummary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(statusBg)
-                        .padding(horizontal = 10.dp, vertical = 4.dp),
-                ) {
-                    Text(
-                        text = statusLabel,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = statusFg,
-                    )
-                }
-                if (plugin.installed && plugin.hasManifest) {
+                if (plugin.hasManifest) {
                     Switch(
                         checked = plugin.enabled,
                         onCheckedChange = onToggleEnabled,
                     )
                 }
             }
-            if (hasUpdate || plugin.configFields.isNotEmpty() || plugin.uiPages.isNotEmpty()) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (hasUpdate && updateResult != null) {
-                        PluginCapabilityChip(
-                            label = "v${plugin.version} → v${updateResult.latestVersion}",
-                            highlighted = true,
-                        )
-                    }
-                    if (plugin.configFields.isNotEmpty()) {
-                        PluginCapabilityChip(stringResource(R.string.plugins_badge_config))
-                    }
-                    if (plugin.uiPages.isNotEmpty()) {
-                        PluginCapabilityChip(stringResource(R.string.plugins_badge_page))
-                    }
-                }
-            }
+
             if (plugin.description.isNotBlank()) {
                 Text(
                     text = plugin.description,
                     fontSize = 12.sp,
+                    lineHeight = 16.sp,
                     color = colors.onSurfaceVariantSummary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
-            if (plugin.error.isNotBlank() && plugin.installed) {
+
+            if (plugin.error.isNotBlank()) {
                 Text(
                     text = plugin.error,
                     fontSize = 11.sp,
                     color = colors.error,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                if (hasUpdate) {
-                    TextButton(
-                        text = stringResource(
-                            if (isUpdating) R.string.plugins_updating else R.string.plugins_update_action,
-                        ),
-                        onClick = onUpdate,
-                        enabled = !isUpdating,
-                        colors = ButtonDefaults.textButtonColorsPrimary(),
-                        minHeight = 32.dp,
+                if (!plugin.enabled) {
+                    PluginCapabilityChip(stringResource(R.string.plugins_status_disabled))
+                } else if (hasUpdate && updateResult != null) {
+                    PluginCapabilityChip(
+                        label = "v${plugin.version} → v${updateResult.latestVersion}",
+                        highlighted = true,
                     )
                 }
-                TextButton(
-                    text = stringResource(R.string.plugins_details_action),
+                Spacer(modifier = Modifier.weight(1f))
+                if (hasUpdate) {
+                    CompactActionPill(
+                        label = stringResource(
+                            if (isUpdating) R.string.plugins_updating else R.string.plugins_update_action,
+                        ),
+                        primary = true,
+                        enabled = !isUpdating,
+                        onClick = onUpdate,
+                    )
+                } else if (firstUiPage != null) {
+                    CompactActionPill(
+                        label = stringResource(R.string.plugins_open_page),
+                        primary = true,
+                        onClick = { onOpenUiPage(firstUiPage) },
+                    )
+                }
+                CompactActionPill(
+                    label = stringResource(R.string.plugins_details_action),
                     onClick = onOpenDetails,
-                    minHeight = 32.dp,
-                )
-                TextButton(
-                    text = stringResource(R.string.plugins_import_action),
-                    onClick = onImport,
-                    minHeight = 32.dp,
                 )
                 if (canRemove) {
-                    TextButton(
-                        text = stringResource(R.string.settings_plugins_remove),
-                        onClick = onRemove,
-                        minHeight = 32.dp,
-                    )
+                    Box(
+                        modifier = Modifier
+                            .size(30.dp)
+                            .clip(CircleShape)
+                            .background(colors.onSurface.copy(alpha = 0.06f))
+                            .clickable(onClick = onRemove),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = MiuixIcons.Delete,
+                            contentDescription = stringResource(R.string.settings_plugins_remove),
+                            modifier = Modifier.size(16.dp),
+                            tint = colors.onSurfaceVariantSummary,
+                        )
+                    }
                 }
             }
         }
@@ -981,11 +685,27 @@ private fun PluginDetailSheet(
     onInstallUpdate: () -> Unit,
     onOpenReleases: (String) -> Unit,
     onOpenUiPage: (PluginUiPageContribution) -> Unit,
+    onChanged: () -> Unit,
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val toast = LocalSplyraToast.current
     val colors = MiuixTheme.colorScheme
     val repo = plugin.update.repo.ifBlank { plugin.repository }
+    var runningHelpers by remember(plugin.pluginId) {
+        mutableStateOf<List<com.kulipai.splyra.runtime.HelperSessionInfo>>(emptyList())
+    }
+    var helperBusyId by remember(plugin.pluginId) { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(plugin.pluginId, plugin.helpers) {
+        if (plugin.helpers.isNotEmpty() && plugin.installed) {
+            runningHelpers = withContext(Dispatchers.IO) {
+                PluginHelperManager.listHelpers(context).filter {
+                    it.pluginId.equals(plugin.pluginId, ignoreCase = true)
+                }
+            }
+        }
+    }
 
     val stringValues = remember(plugin.pluginId, plugin.configFields) {
         mutableStateMapOf<String, String>()
@@ -1263,6 +983,175 @@ private fun PluginDetailSheet(
                                     minHeight = 34.dp,
                                 )
                             }
+                        }
+                    }
+                }
+            }
+
+            val highRiskPerms = plugin.permissions.filter { it in PluginManifestParser.HIGH_RISK_PERMISSIONS }
+            val needsRootCheck = highRiskPerms.any { it.equals("root.exec", ignoreCase = true) }
+            var hostRootReady by remember(plugin.pluginId, needsRootCheck) { mutableStateOf<Boolean?>(null) }
+            var checkingHostRoot by remember(plugin.pluginId, needsRootCheck) { mutableStateOf(false) }
+
+            LaunchedEffect(plugin.pluginId, needsRootCheck) {
+                if (needsRootCheck) {
+                    checkingHostRoot = true
+                    hostRootReady = withContext(Dispatchers.IO) {
+                        RootAppController.ensureRootAccess(context).granted
+                    }
+                    checkingHostRoot = false
+                }
+            }
+
+            if (highRiskPerms.isNotEmpty() && plugin.installed && plugin.hasManifest) {
+                SmallTitle(text = stringResource(R.string.plugins_detail_high_risk_perms))
+                SplyraSheetCard {
+                    if (needsRootCheck) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = when (hostRootReady) {
+                                    true -> stringResource(R.string.plugins_host_root_ready)
+                                    false -> stringResource(R.string.plugins_host_root_missing)
+                                    null -> "…"
+                                },
+                                fontSize = 12.sp,
+                                color = if (hostRootReady == true) colors.primary else colors.onSurfaceVariantSummary,
+                                modifier = Modifier.weight(1f),
+                            )
+                            CompactActionPill(
+                                label = stringResource(R.string.plugins_host_root_recheck),
+                                enabled = !checkingHostRoot,
+                                onClick = {
+                                    checkingHostRoot = true
+                                    scope.launch {
+                                        val res = withContext(Dispatchers.IO) {
+                                            RootAppController.probeRoot(context)
+                                        }
+                                        hostRootReady = res.granted
+                                        checkingHostRoot = false
+                                        if (!res.granted) {
+                                            toast.error(res.detail)
+                                        }
+                                    }
+                                },
+                            )
+                        }
+                        HorizontalDivider()
+                    }
+                    highRiskPerms.forEachIndexed { idx, perm ->
+                        if (idx > 0) HorizontalDivider()
+                        val granted = plugin.grantedPermissions.any { it.equals(perm, ignoreCase = true) }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = perm,
+                                fontSize = 13.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = colors.onSurface,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Switch(
+                                checked = granted,
+                                onCheckedChange = { checked ->
+                                    scope.launch {
+                                        val res = withContext(Dispatchers.IO) {
+                                            PluginManager.setPluginPermission(context, plugin.pluginId, perm, checked)
+                                        }
+                                        res.onSuccess {
+                                            onChanged()
+                                            toast.info(
+                                                context.getString(
+                                                    if (checked) R.string.plugins_perm_granted_toast else R.string.plugins_perm_revoked_toast,
+                                                    perm,
+                                                ),
+                                            )
+                                        }.onFailure { err ->
+                                            toast.error(err.message ?: perm)
+                                        }
+                                    }
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (plugin.helpers.isNotEmpty() && plugin.installed) {
+                SmallTitle(text = stringResource(R.string.plugins_detail_helpers))
+                SplyraSheetCard {
+                    plugin.helpers.forEachIndexed { idx, helper ->
+                        if (idx > 0) HorizontalDivider()
+                        val session = runningHelpers.firstOrNull { it.helperId.equals(helper.id, ignoreCase = true) && it.running }
+                        val busy = helperBusyId == helper.id
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "${helper.id} (${helper.privilege} · ${helper.lifecycle})",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = colors.onSurface,
+                                )
+                                Text(
+                                    text = if (session != null) {
+                                        stringResource(R.string.plugins_helper_running, session.pid)
+                                    } else {
+                                        stringResource(R.string.plugins_helper_stopped)
+                                    },
+                                    fontSize = 11.sp,
+                                    color = if (session != null) colors.primary else colors.onSurfaceVariantSummary,
+                                )
+                            }
+                            TextButton(
+                                text = stringResource(
+                                    if (session != null) R.string.plugins_helper_stop else R.string.plugins_helper_start,
+                                ),
+                                enabled = !busy,
+                                onClick = {
+                                    helperBusyId = helper.id
+                                    scope.launch {
+                                        if (session != null) {
+                                            withContext(Dispatchers.IO) {
+                                                PluginHelperManager.stopHelper(plugin.pluginId, helper.id)
+                                            }
+                                            toast.info(context.getString(R.string.plugins_helper_stopped_toast, helper.id))
+                                        } else {
+                                            val res = withContext(Dispatchers.IO) {
+                                                PluginHelperManager.startHelper(context, plugin.pluginId, helper.id)
+                                            }
+                                            res.onSuccess {
+                                                toast.success(context.getString(R.string.plugins_helper_started_toast, helper.id))
+                                            }.onFailure { err ->
+                                                toast.error(err.message ?: helper.id)
+                                            }
+                                        }
+                                        runningHelpers = withContext(Dispatchers.IO) {
+                                            PluginHelperManager.listHelpers(context).filter {
+                                                it.pluginId.equals(plugin.pluginId, ignoreCase = true)
+                                            }
+                                        }
+                                        helperBusyId = null
+                                    }
+                                },
+                                colors = if (session == null) ButtonDefaults.textButtonColorsPrimary() else ButtonDefaults.textButtonColors(),
+                                minHeight = 32.dp,
+                            )
                         }
                     }
                 }

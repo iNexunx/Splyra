@@ -457,7 +457,7 @@ fun SettingsScreen(
                             BasicComponent(
                                 title = stringResource(R.string.settings_dynamic_color_title),
                                 summary = if (dynamicSupported) {
-                                    stringResource(R.string.settings_dynamic_color_summary)
+                                    null
                                 } else {
                                     stringResource(R.string.settings_dynamic_color_unsupported)
                                 },
@@ -479,11 +479,6 @@ fun SettingsScreen(
                             HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                             BasicComponent(
                                 title = stringResource(R.string.symbol_bar_title),
-                                summary = stringResource(
-                                    R.string.symbol_bar_summary,
-                                    symbolBarConfig.groups.size,
-                                    symbolBarConfig.activeGroup().items.size,
-                                ),
                                 onClick = onOpenSymbolBar,
                             )
                         }
@@ -505,7 +500,6 @@ fun SettingsScreen(
                             Box(modifier = Modifier.onGloballyPositioned { channelBounds = it.boundsInWindow() }) {
                                 BasicComponent(
                                     title = stringResource(R.string.settings_push_channel_title),
-                                    summary = settings.storageChannel.displaySummary(context),
                                     endActions = {
                                         SplyraBlurText(
                                             text = settings.storageChannel.displayLabel(context),
@@ -541,9 +535,9 @@ fun SettingsScreen(
                             BasicComponent(
                                 title = stringResource(R.string.settings_media_auth_title),
                                 summary = if (mediaTreeUri != null) {
-                                    stringResource(R.string.settings_media_auth_granted, mediaTreeUri.toString())
+                                    stringResource(R.string.settings_media_auth_granted_short)
                                 } else {
-                                    stringResource(R.string.settings_media_auth_missing)
+                                    stringResource(R.string.settings_media_auth_missing_short)
                                 },
                                 bottomAction = {
                                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -583,11 +577,6 @@ fun SettingsScreen(
                                 }
                                 BasicComponent(
                                     title = stringResource(R.string.settings_max_log_files_title),
-                                    summary = if (currentLimit <= 0) {
-                                        stringResource(R.string.settings_max_log_files_unlimited_summary)
-                                    } else {
-                                        stringResource(R.string.settings_max_log_files_summary, currentLimit)
-                                    },
                                     endActions = {
                                         SplyraBlurText(
                                             text = currentLabel,
@@ -645,10 +634,6 @@ fun SettingsScreen(
                             Box(modifier = Modifier.onGloballyPositioned { privBounds = it.boundsInWindow() }) {
                                 BasicComponent(
                                     title = stringResource(R.string.settings_privilege_title),
-                                    summary = stringResource(
-                                        R.string.settings_privilege_summary,
-                                        settings.privilegeMode.displayLabel(context),
-                                    ),
                                     endActions = {
                                         SplyraBlurText(
                                             text = settings.privilegeMode.displayLabel(context),
@@ -690,9 +675,9 @@ fun SettingsScreen(
                                     if (isProbingRoot) R.string.settings_root_probing else R.string.settings_root_title,
                                 ),
                                 summary = if (settings.rootGranted) {
-                                    stringResource(R.string.settings_root_granted, settings.rootDetail)
+                                    settings.rootDetail.ifBlank { stringResource(R.string.settings_root_granted_short) }
                                 } else {
-                                    settings.rootDetail.ifBlank { stringResource(R.string.settings_root_hint) }
+                                    stringResource(R.string.settings_root_hint_short)
                                 },
                                 onClick = { probeAndUpdateRoot(autoSwitchMode = true) },
                             )
@@ -710,12 +695,10 @@ fun SettingsScreen(
                                 !rootReadyForKpm -> stringResource(R.string.settings_kpm_need_root)
                                 isProbingKpm -> stringResource(R.string.settings_kpm_probing)
                                 curKpm?.loaded == true -> stringResource(
-                                    R.string.settings_kpm_loaded,
+                                    R.string.settings_kpm_loaded_short,
                                     curKpm.version.ifBlank { "?" },
-                                    curKpm.kpver.ifBlank { "?" },
                                     curKpm.sessions,
                                     curKpm.rules,
-                                    curKpm.hits,
                                 )
                                 else -> stringResource(R.string.settings_kpm_not_loaded)
                             }
@@ -780,7 +763,17 @@ fun SettingsScreen(
                             val installedPluginsCount = pluginsList.count { it.installed }
                             BasicComponent(
                                 title = stringResource(R.string.settings_plugins_title),
-                                summary = stringResource(R.string.settings_plugins_summary, installedPluginsCount),
+                                endActions = if (installedPluginsCount > 0) {
+                                    {
+                                        Text(
+                                            text = installedPluginsCount.toString(),
+                                            fontSize = 13.sp,
+                                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                        )
+                                    }
+                                } else {
+                                    {}
+                                },
                                 onClick = onOpenPlugins,
                             )
                         }
@@ -799,7 +792,6 @@ fun SettingsScreen(
                         ) {
                             BasicComponent(
                                 title = stringResource(R.string.settings_backup_title),
-                                summary = stringResource(R.string.settings_backup_summary),
                                 onClick = {
                                     val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
                                     backupLauncher.launch("splyra-backup-$stamp.zip")
@@ -808,7 +800,6 @@ fun SettingsScreen(
                             HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                             BasicComponent(
                                 title = stringResource(R.string.settings_restore_title),
-                                summary = stringResource(R.string.settings_restore_summary),
                                 onClick = {
                                     restoreLauncher.launch(arrayOf("application/zip", "application/octet-stream"))
                                 },
@@ -829,7 +820,13 @@ fun SettingsScreen(
                         ) {
                             BasicComponent(
                                 title = stringResource(R.string.settings_about_title),
-                                summary = "v${BuildConfig.VERSION_NAME}",
+                                endActions = {
+                                    Text(
+                                        text = "v${BuildConfig.VERSION_NAME}",
+                                        fontSize = 13.sp,
+                                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                    )
+                                },
                                 onClick = onOpenAbout,
                             )
                         }
