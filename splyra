@@ -3385,9 +3385,6 @@ def cmd_sandbox(args):
 
 def _select_plugin_release_asset(assets, spec, abi="arm64-v8a"):
     by_name = {a.get("name"): a for a in assets if isinstance(a, dict) and a.get("name")}
-    so_name = spec["so_name"]
-    if so_name in by_name and by_name[so_name].get("browser_download_url"):
-        return so_name, by_name[so_name]["browser_download_url"]
     zip_cands = [
         (name, a.get("browser_download_url"))
         for name, a in sorted(by_name.items())
@@ -3398,6 +3395,9 @@ def _select_plugin_release_asset(assets, spec, abi="arm64-v8a"):
             return name, url
     if zip_cands:
         return zip_cands[0]
+    so_name = spec["so_name"]
+    if so_name in by_name and by_name[so_name].get("browser_download_url"):
+        return so_name, by_name[so_name]["browser_download_url"]
     so_cands = [
         (name, a.get("browser_download_url"))
         for name, a in sorted(by_name.items())
@@ -3504,11 +3504,320 @@ def _merge_official_catalog(device_payload):
     return merged
 
 
+_PLUGIN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*(\.[a-z0-9][a-z0-9_-]*)+$")
+_PLUGIN_SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$")
+_PLUGIN_MOD_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,62}$")
+_PLUGIN_VALID_KINDS = {"native", "lua", "hybrid"}
+_PLUGIN_VALID_MODES = {"sandbox", "inject", "standalone", "cli"}
+_PLUGIN_VALID_ABIS = {"arm64-v8a", "armeabi-v7a", "x86_64", "x86", "any"}
+_PLUGIN_PACK_EXCLUDES = {".git", "build", "dist", "__pycache__", "native", ".gradle", ".idea"}
+_PLUGIN_FIXED_ZIP_DATE = (2026, 1, 1, 0, 0, 0)
+
+
+def _plugin_is_safe_rel_path(raw):
+    if not isinstance(raw, str) or not raw.strip():
+        return False
+    if raw.startswith(("/", "\\")) or "\\" in raw:
+        return False
+    if len(raw) >= 2 and raw[1] == ":":
+        return False
+    parts = raw.split("/")
+    return all(p not in ("", "..", ".") for p in parts)
+
+
+def _validate_plugin_manifest_obj(manifest, exists_fn, read_prefix_fn, abi=None):
+    errors = []
+    warnings = []
+    if not isinstance(manifest, dict):
+        return ["plugin.json must be a JSON object"], warnings
+    if manifest.get("schema") != 1:
+        errors.append(f"unsupported schema: {manifest.get('schema')!r} (expected 1)")
+    pid = manifest.get("id", "")
+    if not isinstance(pid, str) or not _PLUGIN_ID_RE.match(pid):
+        errors.append(f"invalid id: {pid!r} (expected lowercase reverse-DNS)")
+    name = manifest.get("name", "")
+    if not isinstance(name, str) or not (1 <= len(name.strip()) <= 80):
+        errors.append(f"invalid name: {name!r} (expected 1..80 chars)")
+    version = manifest.get("version", "")
+    if not isinstance(version, str) or not _PLUGIN_SEMVER_RE.match(version):
+        errors.append(f"invalid SemVer version: {version!r}")
+
+    abis = manifest.get("abis", ["any"])
+    if not isinstance(abis, list) or not abis or not all(a in _PLUGIN_VALID_ABIS for a in abis):
+        errors.append(f"invalid abis: {abis!r}")
+    check_abis = [abi] if abi else [a for a in (abis if isinstance(abis, list) else []) if a != "any"]
+    if not check_abis:
+        check_abis = ["arm64-v8a"]
+
+    runtime = manifest.get("runtime")
+    if runtime is not None:
+        if not isinstance(runtime, dict):
+            errors.append("runtime must be an object")
+        else:
+            modes = runtime.get("modes", ["sandbox"])
+            if not isinstance(modes, list) or not modes or not all(m in _PLUGIN_VALID_MODES for m in modes):
+                errors.append(f"invalid runtime.modes: {modes!r}")
+
+    exports = manifest.get("exports") or {}
+    if not isinstance(exports, dict):
+        errors.append("exports must be an object")
+        return errors, warnings
+
+    modules = exports.get("modules") or []
+    if not isinstance(modules, list):
+        errors.append("exports.modules must be a list")
+    else:
+        for mod in modules:
+            if not isinstance(mod, dict):
+                errors.append("exports.modules entry must be an object")
+                continue
+            mname = mod.get("name", "")
+            if not isinstance(mname, str) or not _PLUGIN_MOD_RE.match(mname):
+                errors.append(f"invalid module name: {mname!r}")
+            kind = mod.get("kind", "")
+            if kind not in _PLUGIN_VALID_KINDS:
+                errors.append(f"invalid module kind {kind!r} for {mname!r}")
+                continue
+            if kind == "lua":
+                entry = mod.get("entry", "")
+                if not _plugin_is_safe_rel_path(entry):
+                    errors.append(f"module {mname!r} (lua) requires safe relative 'entry'")
+                elif not exists_fn(entry):
+                    errors.append(f"missing lua entry: {entry}")
+            if kind in ("native", "hybrid"):
+                lib = mod.get("library", "")
+                if not _plugin_is_safe_rel_path(lib) or "/" in lib:
+                    errors.append(f"module {mname!r} ({kind}) requires safe library filename without slashes")
+                else:
+                    found_so = None
+                    for cand_abi in check_abis:
+                        cand_path = f"libs/{cand_abi}/{lib}"
+                        if exists_fn(cand_path):
+                            found_so = cand_path
+                            break
+                    if found_so is None:
+                        errors.append(f"missing native library libs/<abi>/{lib} (checked: {', '.join(check_abis)})")
+                    else:
+                        magic = read_prefix_fn(found_so, 4)
+                        if magic != b"\x7fELF":
+                            errors.append(f"native library is not ELF: {found_so}")
+            if kind == "hybrid":
+                wrap = mod.get("luaWrapper", "")
+                if wrap:
+                    if not _plugin_is_safe_rel_path(wrap):
+                        errors.append(f"unsafe luaWrapper path: {wrap!r}")
+                    elif not exists_fn(wrap):
+                        errors.append(f"missing luaWrapper: {wrap}")
+
+    for stub in exports.get("stubs") or []:
+        if not _plugin_is_safe_rel_path(stub):
+            errors.append(f"unsafe stub path: {stub!r}")
+        elif not exists_fn(stub):
+            errors.append(f"missing stub file: {stub}")
+
+    ui_page = exports.get("uiPage", "")
+    if ui_page:
+        if not _plugin_is_safe_rel_path(ui_page):
+            errors.append(f"unsafe exports.uiPage path: {ui_page!r}")
+        elif not exists_fn(ui_page):
+            errors.append(f"missing exports.uiPage file: {ui_page}")
+
+    contributes = manifest.get("contributes") or {}
+    if isinstance(contributes, dict):
+        for page in contributes.get("uiPages") or []:
+            if isinstance(page, dict):
+                entry = page.get("entry", "")
+                if not _plugin_is_safe_rel_path(entry):
+                    errors.append(f"unsafe contributes.uiPages entry: {entry!r}")
+                elif not exists_fn(entry):
+                    errors.append(f"missing contributes.uiPages entry: {entry}")
+
+    return errors, warnings
+
+
+def validate_plugin_target(path, abi=None):
+    """Validate a Splyra Plugin Protocol v1 directory or .zip package."""
+    if os.path.isdir(path):
+        manifest_path = os.path.join(path, "plugin.json")
+        if not os.path.isfile(manifest_path):
+            return {"ok": False, "path": path, "kind": "dir", "errors": ["missing plugin.json at directory root"], "warnings": []}
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as f:
+                manifest = json.load(f)
+        except Exception as exc:
+            return {"ok": False, "path": path, "kind": "dir", "errors": [f"invalid plugin.json: {exc}"], "warnings": []}
+
+        def exists_fn(rel):
+            return os.path.isfile(os.path.join(path, rel))
+
+        def read_prefix_fn(rel, n):
+            with open(os.path.join(path, rel), "rb") as f:
+                return f.read(n)
+
+        errors, warnings = _validate_plugin_manifest_obj(manifest, exists_fn, read_prefix_fn, abi=abi)
+        return {
+            "ok": len(errors) == 0,
+            "path": os.path.abspath(path),
+            "kind": "dir",
+            "id": manifest.get("id", ""),
+            "name": manifest.get("name", ""),
+            "version": manifest.get("version", ""),
+            "errors": errors,
+            "warnings": warnings,
+        }
+
+    if os.path.isfile(path) and zipfile.is_zipfile(path):
+        errors = []
+        warnings = []
+        try:
+            with zipfile.ZipFile(path, "r") as zf:
+                file_map = {}
+                manifest_prefix = None
+                for info in zf.infolist():
+                    norm = info.filename.replace("\\", "/")
+                    if norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":"):
+                        errors.append(f"ZIP contains absolute path: {info.filename}")
+                        continue
+                    segs = [s for s in norm.split("/") if s]
+                    if ".." in segs:
+                        errors.append(f"ZIP contains path traversal entry: {info.filename}")
+                        continue
+                    clean = "/".join(segs)
+                    if not info.is_dir() and clean:
+                        file_map[clean] = info
+                        if clean == "plugin.json":
+                            manifest_prefix = ""
+                        elif manifest_prefix is None and len(segs) == 2 and segs[1] == "plugin.json":
+                            manifest_prefix = segs[0] + "/"
+                if errors:
+                    return {"ok": False, "path": os.path.abspath(path), "kind": "zip", "errors": errors, "warnings": warnings}
+                if manifest_prefix is None:
+                    return {"ok": False, "path": os.path.abspath(path), "kind": "zip", "errors": ["missing plugin.json in ZIP"], "warnings": warnings}
+                if manifest_prefix:
+                    warnings.append(f"plugin.json is nested under '{manifest_prefix}'; prefer placing it at ZIP root")
+                stripped = {}
+                for k, info in file_map.items():
+                    if not manifest_prefix or k.startswith(manifest_prefix):
+                        rel = k[len(manifest_prefix):] if manifest_prefix else k
+                        if rel:
+                            stripped[rel] = info
+                manifest = json.loads(zf.read(stripped["plugin.json"]).decode("utf-8"))
+
+                def exists_fn(rel):
+                    return rel in stripped
+
+                def read_prefix_fn(rel, n):
+                    with zf.open(stripped[rel], "r") as f:
+                        return f.read(n)
+
+                m_errors, m_warnings = _validate_plugin_manifest_obj(manifest, exists_fn, read_prefix_fn, abi=abi)
+                errors.extend(m_errors)
+                warnings.extend(m_warnings)
+                return {
+                    "ok": len(errors) == 0,
+                    "path": os.path.abspath(path),
+                    "kind": "zip",
+                    "id": manifest.get("id", ""),
+                    "name": manifest.get("name", ""),
+                    "version": manifest.get("version", ""),
+                    "errors": errors,
+                    "warnings": warnings,
+                }
+        except Exception as exc:
+            return {"ok": False, "path": os.path.abspath(path), "kind": "zip", "errors": [f"failed to read ZIP: {exc}"], "warnings": []}
+
+    return {"ok": False, "path": path, "kind": "unknown", "errors": [f"not a plugin directory or .zip: {path}"], "warnings": []}
+
+
+def pack_plugin_dir(src_dir, output_path=None, abi=None):
+    """Validate and deterministically pack a Plugin Protocol v1 directory into a .zip."""
+    src_dir = os.path.abspath(src_dir)
+    check = validate_plugin_target(src_dir, abi=abi)
+    if not check["ok"]:
+        raise ValueError("; ".join(check["errors"]))
+
+    with open(os.path.join(src_dir, "plugin.json"), "r", encoding="utf-8") as f:
+        manifest = json.load(f)
+
+    if output_path is None:
+        slug = manifest["id"].replace(".", "-")
+        ver = manifest["version"]
+        suffix = f"-{abi}" if abi else ""
+        output_path = os.path.abspath(f"{slug}-{ver}{suffix}.zip")
+    else:
+        output_path = os.path.abspath(output_path)
+
+    os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
+    files = []
+    for root_d, dirnames, filenames in os.walk(src_dir):
+        dirnames[:] = sorted(d for d in dirnames if d not in _PLUGIN_PACK_EXCLUDES)
+        for fn in sorted(filenames):
+            if fn.endswith((".pyc", ".pyo")) or fn == ".DS_Store":
+                continue
+            full = os.path.join(root_d, fn)
+            rel = os.path.relpath(full, src_dir).replace(os.sep, "/")
+            if not _plugin_is_safe_rel_path(rel):
+                continue
+            files.append((rel, full))
+    files.sort(key=lambda kv: (0 if kv[0] == "plugin.json" else 1, kv[0]))
+
+    with zipfile.ZipFile(output_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        for rel, full in files:
+            info = zipfile.ZipInfo(rel, date_time=_PLUGIN_FIXED_ZIP_DATE)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            mode = 0o755 if rel.startswith(("libs/", "bin/")) else 0o644
+            info.external_attr = mode << 16
+            with open(full, "rb") as rf:
+                zf.writestr(info, rf.read())
+
+    sha = hashlib.sha256()
+    with open(output_path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            sha.update(chunk)
+    return {
+        "ok": True,
+        "id": manifest["id"],
+        "version": manifest["version"],
+        "output": output_path,
+        "files": len(files),
+        "bytes": os.path.getsize(output_path),
+        "sha256": sha.hexdigest(),
+    }
+
+
 def cmd_plugin(args):
-    """Manage Splyra native plugins on the connected device."""
+    """Manage Splyra plugins locally (validate/pack) and on the connected device."""
     sub = args.plugin_command
     json_mode = bool(getattr(args, "json", False))
     timeout = float(getattr(args, "timeout", 60.0))
+
+    if sub == "validate":
+        res = validate_plugin_target(args.path, abi=getattr(args, "abi", None))
+        if json_mode:
+            emit_json(res)
+            if not res["ok"]:
+                raise SystemExit(1)
+            return
+        if res["ok"]:
+            log_success(f"插件校验通过: {res.get('id')} v{res.get('version')} ({res['kind']})")
+            for w in res.get("warnings", []):
+                log_warn(w)
+            return
+        for e in res.get("errors", []):
+            log_error(e)
+        raise SystemExit(1)
+
+    if sub == "pack":
+        try:
+            res = pack_plugin_dir(args.dir, output_path=getattr(args, "output", None), abi=getattr(args, "abi", None))
+        except Exception as exc:
+            abort_cli(f"打包插件失败: {exc}")
+        if json_mode:
+            emit_json(res)
+            return
+        log_success(f"插件已打包: {res['output']} ({res['bytes']} bytes, {res['files']} files, sha256={res['sha256'][:16]}...)")
+        return
+
     ensure_device()
 
     if sub == "list":
@@ -3535,7 +3844,10 @@ def cmd_plugin(args):
             mod = p.get("module", "?")
             pid = p.get("pluginId", mod)
             ver = p.get("version") or "-"
-            if p.get("loaded"):
+            kind = p.get("kind") or "native"
+            if p.get("installed") and not p.get("enabled", True):
+                status = "disabled"
+            elif p.get("loaded"):
                 status = "loaded"
             elif p.get("installed"):
                 status = "installed"
@@ -3543,14 +3855,55 @@ def cmd_plugin(args):
                 status = "not-installed"
             src = p.get("source") or "none"
             extra = p.get("path") or p.get("repo") or p.get("error") or ""
-            print(f"  - {mod:8s} ({pid})  ver={ver:8s}  status={status:13s}  abi=v{p.get('abiVersion', 1)}  src={src:8s}  {extra}")
+            print(f"  - {mod:10s} ({pid})  ver={ver:8s}  kind={kind:6s}  status={status:13s}  src={src:8s}  {extra}")
+        return
+
+    if sub in ("enable", "disable"):
+        ok, response, _ = _decode_splyra_broadcast(
+            "com.kulipai.splyra.ACTION_PLUGIN",
+            [("op", sub), ("name", args.name)],
+            timeout=timeout,
+        )
+        if not ok:
+            abort_cli(response or f"切换插件状态失败: {args.name}")
+        try:
+            res_obj = json.loads(response)
+        except json.JSONDecodeError:
+            abort_cli(f"设备端返回异常响应: {response}")
+        if json_mode:
+            emit_json(res_obj)
+            return
+        plugin = res_obj.get("plugin") or {}
+        verb = "已启用" if sub == "enable" else "已禁用"
+        log_success(f"插件{verb}: {plugin.get('module', args.name)} ({plugin.get('pluginId', '')})")
         return
 
     if sub == "install":
         target = args.target
         temp_download = None
         dl_meta = None
-        if os.path.isfile(target):
+        if os.path.isdir(target):
+            tmp_dir = tempfile.mkdtemp(prefix="splyra_pack_")
+            tmp_zip = os.path.join(tmp_dir, "plugin.zip")
+            try:
+                pack_plugin_dir(target, output_path=tmp_zip)
+            except Exception as exc:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                abort_cli(f"目录插件校验/打包失败: {exc}")
+            local_file = tmp_zip
+            temp_download = tmp_zip
+        elif os.path.isfile(target):
+            if target.lower().endswith(".zip") and zipfile.is_zipfile(target):
+                with zipfile.ZipFile(target, "r") as zf:
+                    has_manifest = any(
+                        n.replace("\\", "/").strip("/") == "plugin.json"
+                        or (len(n.replace("\\", "/").strip("/").split("/")) == 2 and n.replace("\\", "/").strip("/").endswith("/plugin.json"))
+                        for n in zf.namelist()
+                    )
+                if has_manifest:
+                    v = validate_plugin_target(target)
+                    if not v["ok"]:
+                        abort_cli(f"插件包校验失败: {'; '.join(v['errors'])}")
             local_file = target
         else:
             spec = _resolve_official_plugin(target)
@@ -3601,6 +3954,9 @@ def cmd_plugin(args):
             if temp_download and os.path.exists(temp_download):
                 try:
                     os.unlink(temp_download)
+                    parent_d = os.path.dirname(temp_download)
+                    if os.path.basename(parent_d).startswith("splyra_pack_"):
+                        shutil.rmtree(parent_d, ignore_errors=True)
                 except OSError:
                     pass
         return
@@ -6731,6 +7087,23 @@ def main():
     p_plugin_remove.add_argument("name", help="插件模块名或别名（如 emu / Emu / splyra-emu）")
     p_plugin_remove.add_argument("--timeout", type=float, default=15.0, help="IPC 超时秒数")
     p_plugin_remove.add_argument("--json", action="store_true", help="输出 JSON")
+    p_plugin_enable = plugin_sub.add_parser("enable", help="启用已安装的清单插件")
+    p_plugin_enable.add_argument("name", help="插件 ID 或模块名")
+    p_plugin_enable.add_argument("--timeout", type=float, default=15.0, help="IPC 超时秒数")
+    p_plugin_enable.add_argument("--json", action="store_true", help="输出 JSON")
+    p_plugin_disable = plugin_sub.add_parser("disable", help="禁用已安装的清单插件")
+    p_plugin_disable.add_argument("name", help="插件 ID 或模块名")
+    p_plugin_disable.add_argument("--timeout", type=float, default=15.0, help="IPC 超时秒数")
+    p_plugin_disable.add_argument("--json", action="store_true", help="输出 JSON")
+    p_plugin_validate = plugin_sub.add_parser("validate", help="本地校验插件目录或 Protocol v1 .zip 包（无需连接设备）")
+    p_plugin_validate.add_argument("path", help="插件目录或 .zip 文件路径")
+    p_plugin_validate.add_argument("--abi", default=None, help="指定校验目标 ABI（如 arm64-v8a）")
+    p_plugin_validate.add_argument("--json", action="store_true", help="输出 JSON")
+    p_plugin_pack = plugin_sub.add_parser("pack", help="校验并将插件目录打包为确定性 Protocol v1 .zip（无需连接设备）")
+    p_plugin_pack.add_argument("dir", help="包含 plugin.json 的插件目录路径")
+    p_plugin_pack.add_argument("-o", "--output", default=None, help="输出 .zip 文件路径")
+    p_plugin_pack.add_argument("--abi", default=None, help="校验目标 ABI（如 arm64-v8a）")
+    p_plugin_pack.add_argument("--json", action="store_true", help="输出 JSON")
 
     p_kpm = subparsers.add_parser("kpm", help="无注入 Pure-KPM 代理模式 (免 LSPosed 作用域 / 免目标 .so 注入)")
     kpm_sub = p_kpm.add_subparsers(dest="kpm_command", required=True)

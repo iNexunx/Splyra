@@ -1914,6 +1914,17 @@ class SplyraCliTests(unittest.TestCase):
             self.assertEqual(res["download"]["tag"], "v0.1.0")
             self.assertEqual(res["download"]["sha256"], so_sha)
 
+        # 3b) release asset selector prefers Protocol v1 ABI .zip over bare .so
+        picked_name, _ = splyra._select_plugin_release_asset(
+            [
+                {"name": "libsplyra_emu.so", "browser_download_url": "https://example.invalid/libsplyra_emu.so"},
+                {"name": "splyra-emu-0.2.0-arm64-v8a.zip", "browser_download_url": "https://example.invalid/splyra-emu.zip"},
+            ],
+            splyra.OFFICIAL_PLUGINS["emu"],
+            abi="arm64-v8a",
+        )
+        self.assertEqual(picked_name, "splyra-emu-0.2.0-arm64-v8a.zip")
+
         # 4) plugin remove emu
         rm_args = argparse.Namespace(plugin_command="remove", name="emu", timeout=15.0, json=True)
         with patch.object(splyra, "ensure_device"), \
@@ -1927,6 +1938,100 @@ class SplyraCliTests(unittest.TestCase):
             res = json.loads(buf.getvalue())
             self.assertTrue(res["ok"])
             self.assertEqual(res["removed"]["module"], "Emu")
+
+    def test_plugin_validate_pack_and_toggle_cli(self):
+        import base64
+        import zipfile
+
+        def b64_result(code, obj):
+            raw = base64.b64encode(json.dumps(obj).encode("utf-8")).decode("ascii")
+            return f'Broadcast completed: result={code}, data="B64:{raw}"', ""
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            pdir = os.path.join(tmpd, "demo-plugin")
+            os.makedirs(os.path.join(pdir, "lua"))
+            os.makedirs(os.path.join(pdir, "stubs"))
+            manifest = {
+                "schema": 1,
+                "id": "dev.test.demo",
+                "name": "Demo Plugin",
+                "version": "1.2.3",
+                "runtime": {"modes": ["sandbox"]},
+                "exports": {
+                    "modules": [{"name": "DemoMod", "kind": "lua", "entry": "lua/init.lua"}],
+                    "stubs": ["stubs/DemoMod.lua"],
+                },
+            }
+            with open(os.path.join(pdir, "plugin.json"), "w", encoding="utf-8") as f:
+                json.dump(manifest, f)
+            with open(os.path.join(pdir, "lua", "init.lua"), "w", encoding="utf-8") as f:
+                f.write("return { isAvailable = function() return true end }\n")
+            with open(os.path.join(pdir, "stubs", "DemoMod.lua"), "w", encoding="utf-8") as f:
+                f.write("---@meta\n")
+
+            # 1) validate dir (offline, ensure_device not called)
+            res = splyra.validate_plugin_target(pdir)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["id"], "dev.test.demo")
+
+            # 2) pack dir -> deterministic zip with root plugin.json
+            out_zip = os.path.join(tmpd, "demo-1.2.3.zip")
+            pack_res = splyra.pack_plugin_dir(pdir, output_path=out_zip)
+            self.assertTrue(pack_res["ok"])
+            self.assertTrue(os.path.isfile(out_zip))
+            with zipfile.ZipFile(out_zip, "r") as zf:
+                self.assertEqual(zf.namelist()[0], "plugin.json")
+            self.assertTrue(splyra.validate_plugin_target(out_zip)["ok"])
+
+            # 3) reject invalid manifest & Zip-Slip
+            bad_zip = os.path.join(tmpd, "bad.zip")
+            with zipfile.ZipFile(bad_zip, "w") as zf:
+                zf.writestr("plugin.json", json.dumps({"schema": 2, "id": "BAD", "name": "Bad", "version": "nope"}))
+                zf.writestr("../escape.lua", "bad")
+            bad_res = splyra.validate_plugin_target(bad_zip)
+            self.assertFalse(bad_res["ok"])
+            self.assertTrue(any("traversal" in e for e in bad_res["errors"]))
+
+            # 4) reject missing lua entry
+            missing_dir = os.path.join(tmpd, "missing")
+            os.makedirs(missing_dir)
+            with open(os.path.join(missing_dir, "plugin.json"), "w", encoding="utf-8") as f:
+                json.dump(manifest, f)
+            miss_res = splyra.validate_plugin_target(missing_dir)
+            self.assertFalse(miss_res["ok"])
+            self.assertTrue(any("missing lua entry" in e for e in miss_res["errors"]))
+
+        # 5) enable / disable IPC + list shows disabled & kind
+        for op in ("enable", "disable"):
+            args = argparse.Namespace(plugin_command=op, name="DemoMod", timeout=15.0, json=True)
+            with patch.object(splyra, "ensure_device"), \
+                 patch.object(splyra, "adb_shell_argv", return_value=b64_result(0, {
+                     "ok": True,
+                     "plugin": {"module": "DemoMod", "pluginId": "dev.test.demo", "enabled": (op == "enable")},
+                 })):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    splyra.cmd_plugin(args)
+                obj = json.loads(buf.getvalue())
+                self.assertTrue(obj["ok"])
+                self.assertEqual(obj["plugin"]["enabled"], op == "enable")
+
+        list_args = argparse.Namespace(plugin_command="list", timeout=15.0, json=False)
+        with patch.object(splyra, "ensure_device"), \
+             patch.object(splyra, "adb_shell_argv", return_value=b64_result(0, {
+                 "abi": "arm64-v8a", "abiVersion": 1, "pluginsDir": "/tmp/p",
+                 "plugins": [{
+                     "module": "DemoMod", "pluginId": "dev.test.demo", "version": "1.2.3",
+                     "kind": "lua", "enabled": False, "installed": True, "loaded": False,
+                     "source": "imported", "path": "/tmp/p/dev.test.demo/lua/init.lua",
+                 }],
+             })):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                splyra.cmd_plugin(list_args)
+            txt = buf.getvalue()
+            self.assertIn("kind=lua", txt)
+            self.assertIn("status=disabled", txt)
 
     def test_proguard_keeps_kpm_jni_bridge_methods(self):
         repo_root = pathlib.Path(__file__).resolve().parents[1]

@@ -1,6 +1,7 @@
 package com.kulipai.splyra.ui.editor
 
 import android.content.Context
+import com.kulipai.splyra.runtime.PluginManager
 import io.github.rosemoe.sora.lang.completion.CompletionItemKind
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -26,11 +27,12 @@ object SplyraLuaCompletionCatalog {
     private val typeMembers = LinkedHashMap<String, MutableList<LuaApiItem>>()
     private val modulePrimaryClass = LinkedHashMap<String, String>()
     private val topLevelItems = mutableListOf<LuaApiItem>()
-    private val moduleNames = linkedSetOf(
+    private val builtinModuleNames = linkedSetOf(
         "Kernel", "Syscall", "Protobuf", "Emu", "Splyra",
         "Log", "Sys", "Java", "Native", "Dex", "Ui", "Il2Cpp", "Bundle", "Fs", "Json", "Crypto",
         "string", "table", "math", "bit", "ffi",
     )
+    private val moduleNames = linkedSetOf<String>().apply { addAll(builtinModuleNames) }
 
     val commonJavaClasses: List<String> = listOf(
         "android.app.Activity",
@@ -196,12 +198,31 @@ object SplyraLuaCompletionCatalog {
         if (loaded) return
         synchronized(this) {
             if (loaded) return
-            resetState()
-            loadStubsFromAssets(context)
-            addBuiltinModules()
-            addTopLevelHooksAndKeywords()
-            loaded = true
+            reloadLocked(context)
         }
+    }
+
+    fun reload(context: Context) {
+        synchronized(this) {
+            reloadLocked(context)
+        }
+    }
+
+    fun reloadPluginStubs(context: Context) {
+        if (!loaded) return
+        synchronized(this) {
+            if (!loaded) return
+            reloadLocked(context)
+        }
+    }
+
+    private fun reloadLocked(context: Context) {
+        resetState()
+        loadStubsFromAssets(context)
+        addBuiltinModules()
+        loadStubsFromPlugins(context)
+        addTopLevelHooksAndKeywords()
+        loaded = true
     }
 
     internal fun resetForTest() {
@@ -213,10 +234,22 @@ object SplyraLuaCompletionCatalog {
         }
     }
 
+    internal fun loadStubTextForTest(moduleGuess: String, stubText: String) {
+        synchronized(this) {
+            if (moduleGuess.isNotBlank()) {
+                moduleNames.add(moduleGuess)
+            }
+            parseStubLines(moduleGuess, stubText.lines())
+            addTopLevelHooksAndKeywords()
+        }
+    }
+
     private fun resetState() {
         typeMembers.clear()
         modulePrimaryClass.clear()
         topLevelItems.clear()
+        moduleNames.clear()
+        moduleNames.addAll(builtinModuleNames)
     }
 
     fun getModuleNames(): Set<String> = moduleNames
@@ -275,6 +308,23 @@ object SplyraLuaCompletionCatalog {
                 }
             }.getOrDefault(emptyList())
             parseStubLines(moduleGuess, lines)
+        }
+    }
+
+    private fun loadStubsFromPlugins(context: Context) {
+        val pluginModules = runCatching { PluginManager.getEnabledPluginModuleNames(context) }
+            .getOrDefault(emptySet())
+        for (modName in pluginModules) {
+            moduleNames.add(modName)
+        }
+        val stubFiles = runCatching { PluginManager.getEnabledPluginStubFiles(context) }
+            .getOrDefault(emptyList())
+        for ((moduleGuess, file) in stubFiles) {
+            moduleNames.add(moduleGuess)
+            val lines = runCatching { file.readLines(Charsets.UTF_8) }.getOrDefault(emptyList())
+            if (lines.isNotEmpty()) {
+                parseStubLines(moduleGuess, lines)
+            }
         }
     }
 

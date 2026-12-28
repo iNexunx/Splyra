@@ -341,6 +341,8 @@ const PluginRecord = struct {
     install_dir_len: usize = 0,
     assets_dir_buf: [512]u8 = @splat(0),
     assets_dir_len: usize = 0,
+    config_path_buf: [512]u8 = @splat(0),
+    config_path_len: usize = 0,
     err_buf: [192]u8 = @splat(0),
     err_len: usize = 0,
     dl_handle: ?*anyopaque = null,
@@ -372,6 +374,9 @@ const PluginRecord = struct {
     }
     fn assetsDir(self: *const PluginRecord) []const u8 {
         return self.assets_dir_buf[0..self.assets_dir_len];
+    }
+    fn configPath(self: *const PluginRecord) []const u8 {
+        return self.config_path_buf[0..self.config_path_len];
     }
     fn errMsg(self: *const PluginRecord) []const u8 {
         return self.err_buf[0..self.err_len];
@@ -669,7 +674,7 @@ fn isBuiltinName(name: []const u8) bool {
 }
 
 fn pushPluginContextTable(L: ?*lua.lua_State, rec: *const PluginRecord) void {
-    lua.lua_createtable(L, 0, 4);
+    lua.lua_createtable(L, 0, 5);
     const tbl = lua.lua_gettop(L);
 
     const pid = if (rec.id_len > 0) rec.pluginId() else rec.modName();
@@ -687,6 +692,10 @@ fn pushPluginContextTable(L: ?*lua.lua_State, rec: *const PluginRecord) void {
     const adir = rec.assetsDir();
     lua.lua_pushlstring(L, adir.ptr, adir.len);
     lua.lua_setfield(L, tbl, "assetsDir");
+
+    const cpath = rec.configPath();
+    lua.lua_pushlstring(L, cpath.ptr, cpath.len);
+    lua.lua_setfield(L, tbl, "configPath");
 }
 
 fn jsonString(obj: std.json.ObjectMap, key: []const u8) []const u8 {
@@ -798,6 +807,7 @@ pub fn syncManifestsJson(json_bytes: []const u8) void {
         rec.lua_wrapper_len = copyToBuf(&rec.lua_wrapper_buf, jsonString(obj, "luaWrapper"));
         rec.install_dir_len = copyToBuf(&rec.install_dir_buf, jsonString(obj, "installDir"));
         rec.assets_dir_len = copyToBuf(&rec.assets_dir_buf, jsonString(obj, "assetsDir"));
+        rec.config_path_len = copyToBuf(&rec.config_path_buf, jsonString(obj, "configPath"));
         if (!new_enabled) {
             rec.err_len = copyToBuf(&rec.err_buf, "plugin is disabled");
         } else if (!same_loaded_native) {
@@ -822,6 +832,7 @@ pub fn syncManifestsJson(json_bytes: []const u8) void {
             rec.lua_wrapper_len = 0;
             rec.install_dir_len = 0;
             rec.assets_dir_len = 0;
+            rec.config_path_len = 0;
             rec.id_len = 0;
             rec.ver_len = 0;
             rec.desc_len = 0;
@@ -1631,6 +1642,7 @@ test "plugin_loader manifest sync supports pure-lua, disable toggle, and mode ga
         \\  pluginId = ctx.pluginId,
         \\  module = ctx.module,
         \\  assetsDir = ctx.assetsDir,
+        \\  configPath = ctx.configPath,
         \\  add = function(a, b) return a + b end,
         \\}
     ;
@@ -1655,7 +1667,7 @@ test "plugin_loader manifest sync supports pure-lua, disable toggle, and mode ga
     register(L);
 
     // 1. Sync enabled pure-lua plugin
-    const sync_on = "[{\"module\":\"DemoLua\",\"pluginId\":\"dev.test.demolua\",\"version\":\"1.0.0\",\"kind\":\"lua\",\"enabled\":true,\"modes\":[\"sandbox\"],\"luaEntry\":\"" ++ tmp_path ++ "\",\"installDir\":\"/tmp\",\"assetsDir\":\"/tmp/assets\"}]";
+    const sync_on = "[{\"module\":\"DemoLua\",\"pluginId\":\"dev.test.demolua\",\"version\":\"1.0.0\",\"kind\":\"lua\",\"enabled\":true,\"modes\":[\"sandbox\"],\"luaEntry\":\"" ++ tmp_path ++ "\",\"installDir\":\"/tmp\",\"assetsDir\":\"/tmp/assets\",\"configPath\":\"/tmp/cfg.json\"}]";
     syncManifestsJson(sync_on);
     refreshLuaPreloads(L);
 
@@ -1665,6 +1677,7 @@ test "plugin_loader manifest sync supports pure-lua, disable toggle, and mode ga
         \\assert(Demo.pluginId == "dev.test.demolua")
         \\assert(Demo.module == "DemoLua")
         \\assert(Demo.assetsDir == "/tmp/assets")
+        \\assert(Demo.configPath == "/tmp/cfg.json")
         \\assert(Demo.add(19, 23) == 42)
     ;
     try std.testing.expectEqual(lua.LUA_OK, lua.luaL_loadbuffer(L, check_on.ptr, check_on.len, "=on"));

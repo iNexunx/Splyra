@@ -39,6 +39,32 @@ data class PluginRuntimeReq(
     val requiresBtf: Boolean = false,
 )
 
+data class PluginUiPageContribution(
+    val id: String,
+    val title: String,
+    val entry: String,
+    val placement: String = "plugin_detail",
+)
+
+data class PluginUpdateConfig(
+    val provider: String = "none", // "github_release" | "url_json" | "none"
+    val repo: String = "",
+    val assetPattern: String = "",
+    val manifestUrl: String = "",
+)
+
+data class PluginConfigField(
+    val key: String,
+    val type: String, // "boolean" | "string" | "integer" | "number"
+    val title: String,
+    val description: String = "",
+    val defaultValue: String = "",
+    val defaultBool: Boolean = false,
+    val enumValues: List<String> = emptyList(),
+    val minimum: Double? = null,
+    val maximum: Double? = null,
+)
+
 data class PluginManifest(
     val schema: Int,
     val id: String,
@@ -63,6 +89,9 @@ data class PluginManifest(
     val stubs: List<String> = emptyList(),
     val assetsDir: String = "assets",
     val uiPage: String = "",
+    val uiPages: List<PluginUiPageContribution> = emptyList(),
+    val configFields: List<PluginConfigField> = emptyList(),
+    val update: PluginUpdateConfig = PluginUpdateConfig(),
 )
 
 data class PluginRegistryEntry(
@@ -81,6 +110,8 @@ object PluginManifestParser {
     private val HELPER_ID_RE = Regex("^[a-z][a-z0-9_-]{0,62}$")
     private val VALID_KINDS = setOf("native", "lua", "hybrid")
     private val VALID_MODES = setOf("sandbox", "inject", "standalone", "cli")
+    private val VALID_CONFIG_TYPES = setOf("boolean", "string", "integer", "number")
+    private val GITHUB_REPO_RE = Regex("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
     fun isSafeRelativePath(raw: String): Boolean {
         if (raw.isBlank()) return false
@@ -217,6 +248,104 @@ object PluginManifestParser {
         val rawUiPage = exportsObj?.optString("uiPage", "")?.trim().orEmpty()
         val uiPage = if (rawUiPage.isNotEmpty() && isSafeRelativePath(rawUiPage)) rawUiPage else ""
 
+        val contributesObj = obj.optJSONObject("contributes")
+        val uiPages = mutableListOf<PluginUiPageContribution>()
+        val uiPagesArr = contributesObj?.optJSONArray("uiPages")
+        if (uiPagesArr != null) {
+            for (i in 0 until uiPagesArr.length()) {
+                val p = uiPagesArr.optJSONObject(i) ?: continue
+                val pid = p.optString("id", "").trim()
+                val title = p.optString("title", "").trim()
+                val entry = p.optString("entry", "").trim()
+                if (pid.isEmpty() || entry.isEmpty() || !isSafeRelativePath(entry)) continue
+                val placement = p.optString("placement", "plugin_detail").trim().ifEmpty { "plugin_detail" }
+                uiPages.add(
+                    PluginUiPageContribution(
+                        id = pid,
+                        title = title.ifEmpty { pid },
+                        entry = entry,
+                        placement = placement,
+                    ),
+                )
+            }
+        }
+        if (uiPage.isNotEmpty() && uiPages.none { it.entry == uiPage }) {
+            uiPages.add(
+                0,
+                PluginUiPageContribution(
+                    id = "default",
+                    title = name,
+                    entry = uiPage,
+                    placement = "plugin_detail",
+                ),
+            )
+        }
+
+        val configFields = mutableListOf<PluginConfigField>()
+        val configProps = obj.optJSONObject("configSchema")?.optJSONObject("properties")
+        if (configProps != null) {
+            val keys = configProps.keys()
+            while (keys.hasNext()) {
+                val key = keys.next().trim()
+                if (key.isEmpty()) continue
+                val prop = configProps.optJSONObject(key) ?: continue
+                val fieldType = prop.optString("type", "").trim().lowercase(Locale.ROOT)
+                if (fieldType !in VALID_CONFIG_TYPES) continue
+                val title = prop.optString("title", key).trim().ifEmpty { key }
+                val desc = prop.optString("description", "").trim()
+                val enumValues = readStringList(prop.optJSONArray("enum"))
+                val defaultBool = if (fieldType == "boolean") prop.optBoolean("default", false) else false
+                val defaultValue = when {
+                    fieldType == "boolean" -> defaultBool.toString()
+                    prop.has("default") && !prop.isNull("default") -> prop.opt("default")?.toString().orEmpty()
+                    enumValues.isNotEmpty() -> enumValues.first()
+                    else -> ""
+                }
+                val minimum = if (prop.has("minimum") && !prop.isNull("minimum")) {
+                    prop.optDouble("minimum").takeIf { !it.isNaN() }
+                } else {
+                    null
+                }
+                val maximum = if (prop.has("maximum") && !prop.isNull("maximum")) {
+                    prop.optDouble("maximum").takeIf { !it.isNaN() }
+                } else {
+                    null
+                }
+                configFields.add(
+                    PluginConfigField(
+                        key = key,
+                        type = fieldType,
+                        title = title,
+                        description = desc,
+                        defaultValue = defaultValue,
+                        defaultBool = defaultBool,
+                        enumValues = enumValues,
+                        minimum = minimum,
+                        maximum = maximum,
+                    ),
+                )
+            }
+        }
+
+        val repository = obj.optString("repository", "").trim()
+        val updateObj = obj.optJSONObject("update")
+        val updateConfig = if (updateObj != null) {
+            val provider = updateObj.optString("provider", "none").trim().lowercase(Locale.ROOT).ifEmpty { "none" }
+            val repo = updateObj.optString("repo", "").trim().ifEmpty {
+                if (provider == "github_release" && GITHUB_REPO_RE.matches(repository)) repository else ""
+            }
+            PluginUpdateConfig(
+                provider = provider,
+                repo = repo,
+                assetPattern = updateObj.optString("assetPattern", "").trim(),
+                manifestUrl = updateObj.optString("manifestUrl", "").trim(),
+            )
+        } else if (GITHUB_REPO_RE.matches(repository)) {
+            PluginUpdateConfig(provider = "github_release", repo = repository)
+        } else {
+            PluginUpdateConfig()
+        }
+
         // Unknown fields and x-* vendor extensions are intentionally ignored for forward compatibility.
         PluginManifest(
             schema = schema,
@@ -229,7 +358,7 @@ object PluginManifestParser {
             authorUrl = authorUrl,
             license = obj.optString("license", "").trim(),
             homepage = obj.optString("homepage", "").trim(),
-            repository = obj.optString("repository", "").trim(),
+            repository = repository,
             tags = readStringList(obj.optJSONArray("tags")),
             minSplyraVersion = obj.optString("minSplyraVersion", "").trim(),
             abiVersion = abiVersion,
@@ -242,6 +371,9 @@ object PluginManifestParser {
             stubs = stubs,
             assetsDir = assetsDir,
             uiPage = uiPage,
+            uiPages = uiPages,
+            configFields = configFields,
+            update = updateConfig,
         )
     }
 
@@ -557,5 +689,68 @@ object PluginRegistryStore {
             }
         }
         return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+}
+
+object PluginConfigStore {
+    fun load(configFile: File): Map<String, Any> {
+        if (!configFile.isFile) return emptyMap()
+        val raw = runCatching { configFile.readText(Charsets.UTF_8) }.getOrNull() ?: return emptyMap()
+        val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return emptyMap()
+        val out = LinkedHashMap<String, Any>()
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            if (obj.isNull(key)) continue
+            when (val v = obj.opt(key)) {
+                is Boolean -> out[key] = v
+                is Int -> out[key] = v.toLong()
+                is Long -> out[key] = v
+                is Double -> out[key] = v
+                is Number -> out[key] = v.toDouble()
+                is String -> out[key] = v
+            }
+        }
+        return out
+    }
+
+    fun save(configFile: File, values: Map<String, Any>) {
+        configFile.parentFile?.mkdirs()
+        val payload = toJsonString(values) + "\n"
+        val tmpFile = File(configFile.parentFile, "${configFile.name}.tmp")
+        tmpFile.writeText(payload, Charsets.UTF_8)
+        if (!tmpFile.renameTo(configFile)) {
+            tmpFile.copyTo(configFile, overwrite = true)
+            tmpFile.delete()
+        }
+    }
+
+    fun effectiveValues(
+        fields: List<PluginConfigField>,
+        saved: Map<String, Any>,
+    ): Map<String, Any> {
+        val out = LinkedHashMap<String, Any>()
+        for (field in fields) {
+            val existing = saved[field.key]
+            if (existing != null) {
+                out[field.key] = existing
+                continue
+            }
+            when (field.type) {
+                "boolean" -> out[field.key] = field.defaultBool
+                "integer" -> out[field.key] = field.defaultValue.toLongOrNull() ?: 0L
+                "number" -> out[field.key] = field.defaultValue.toDoubleOrNull() ?: 0.0
+                else -> out[field.key] = field.defaultValue
+            }
+        }
+        return out
+    }
+
+    fun toJsonString(values: Map<String, Any>): String {
+        val obj = JSONObject()
+        for ((k, v) in values) {
+            obj.put(k, v)
+        }
+        return obj.toString(2)
     }
 }

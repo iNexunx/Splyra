@@ -3,6 +3,7 @@ package com.kulipai.splyra.runtime
 import com.kulipai.splyra.cli.CliReceiver
 import com.kulipai.splyra.project.ProjectMode
 import com.kulipai.splyra.project.ProjectTemplate
+import com.kulipai.splyra.ui.editor.SplyraLuaCompletionCatalog
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -231,5 +232,61 @@ class PluginManagerAndSandboxTest {
         } finally {
             tmpDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun pluginUpdateChecker_compareSemVer_andAssetSelection() {
+        assertTrue(PluginUpdateChecker.compareSemVer("v0.2.0", "0.1.9") > 0)
+        assertTrue(PluginUpdateChecker.compareSemVer("1.0.0", "1.0.0-beta.1") > 0)
+        assertTrue(PluginUpdateChecker.compareSemVer("0.1.0", "v0.1.0") == 0)
+        assertTrue(PluginUpdateChecker.compareSemVer("0.1.0", "0.2.0") < 0)
+
+        assertTrue(PluginUpdateChecker.matchAssetPattern("splyra-emu-0.2.0-arm64-v8a.zip", "splyra-emu-*-arm64-v8a.zip"))
+        assertFalse(PluginUpdateChecker.matchAssetPattern("splyra-emu-0.2.0-x86_64.zip", "splyra-emu-*-arm64-v8a.zip"))
+
+        val assets = listOf(
+            "SHA256SUMS.txt" to "https://example.invalid/SHA256SUMS.txt",
+            "splyra-demo-0.2.0-x86_64.zip" to "https://example.invalid/x86_64.zip",
+            "splyra-demo-0.2.0-arm64-v8a.zip" to "https://example.invalid/arm64.zip",
+            "libsplyra_demo.so" to "https://example.invalid/libsplyra_demo.so",
+        )
+        assertEquals(
+            "splyra-demo-0.2.0-arm64-v8a.zip",
+            PluginUpdateChecker.selectBestAsset(assets, "", "arm64-v8a")?.first,
+        )
+        assertEquals(
+            "splyra-demo-0.2.0-x86_64.zip",
+            PluginUpdateChecker.selectBestAsset(assets, "*-x86_64.zip", "arm64-v8a")?.first,
+        )
+    }
+
+    @Test
+    fun completionCatalog_loadsPluginStub_andResetsCleanly() {
+        val stub = """
+            ---@meta
+            ---@class DemoHello
+            local DemoHello = {}
+            ---@param name? string
+            ---@return string
+            function DemoHello.hello(name) end
+            ---@param a number
+            ---@param b number
+            ---@return number
+            function DemoHello.add(a, b) end
+            return DemoHello
+        """.trimIndent()
+
+        SplyraLuaCompletionCatalog.resetForTest()
+        try {
+            SplyraLuaCompletionCatalog.loadStubTextForTest("DemoHello", stub)
+            assertTrue(SplyraLuaCompletionCatalog.getModuleNames().contains("DemoHello"))
+            val members = SplyraLuaCompletionCatalog.getMembersForType("DemoHello").map { it.name }
+            assertTrue(members.contains("hello"))
+            assertTrue(members.contains("add"))
+        } finally {
+            SplyraLuaCompletionCatalog.resetForTest()
+        }
+        assertFalse(SplyraLuaCompletionCatalog.getModuleNames().contains("DemoHello"))
+        assertTrue(SplyraLuaCompletionCatalog.getMembersForType("DemoHello").isEmpty())
     }
 }

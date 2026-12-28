@@ -174,7 +174,7 @@
 | `exports.helpers[].args` | `string[]` | 否 | `[P3]` | 默认启动参数（支持占位符 `${socket}`, `${dataDir}`, `${assetsDir}`）。 |
 | `exports.stubs` | `string[]` | 否 | `[P2]` | 包内 LuaLS `.lua` 存根路径列表，Sora 编辑器自动纳入补全与签名提示。 |
 | `exports.assetsDir` | `string` | 否 | `[P1]` | 插件只读资源根目录（默认 `"assets"`）。 |
-| `exports.uiPage` | `string` | 否 | `[P2]` | 快捷字段：等价于在 `contributes.uiPages` 中声明一个 `placement: "plugin_detail"` 的页面入口。 |
+| `exports.uiPage` | `string` | 否 | `[P2]` | 快捷字段：等价于在 `contributes.uiPages` 中声明一个 `placement: "plugin_detail"` 的页面入口。宿主执行时传入上下文表 `ctx = { pluginId, installDir, assetsDir, configPath, config, action }`；若脚本返回一个表 `{ title = "...", sections = { { title = "...", items = { { type = "text"|"kv"|"button", label = "...", value = "...", action = "..." } } } } }`，宿主将自动渲染为原生表单卡片（点击 `button` 会携带 `ctx.action` 重新执行脚本），`print()` 输出也会同时展示在底部控制台区域。 |
 
 ### 3.5 `contributes`（宿主扩展点声明）
 

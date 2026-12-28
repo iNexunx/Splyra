@@ -341,6 +341,17 @@ class CliReceiver : BroadcastReceiver() {
                     }.toString()
                     0 to payload
                 }
+                "enable", "disable" -> {
+                    val name = intent.getStringExtra("name")?.trim().orEmpty()
+                    require(name.isNotEmpty()) { "Missing 'name' extra" }
+                    val enabled = operation == "enable"
+                    val updated = PluginManager.setPluginEnabled(appContext, name, enabled).getOrThrow()
+                    val payload = JSONObject().apply {
+                        put("ok", true)
+                        put("plugin", updated.toJsonObject())
+                    }.toString()
+                    0 to payload
+                }
                 else -> error("Unknown plugin operation: $operation")
             }
         }

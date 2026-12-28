@@ -3,6 +3,7 @@ package com.kulipai.splyra.runtime
 import android.content.Context
 import android.net.Uri
 import android.os.Build
+import com.kulipai.splyra.ui.editor.SplyraLuaCompletionCatalog
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -45,6 +46,11 @@ data class PluginInfo(
     val permissions: List<String> = emptyList(),
     val installDir: String = "",
     val hasManifest: Boolean = false,
+    // Protocol v1 Phase 2 metadata (defaulted for backward compatibility)
+    val stubs: List<String> = emptyList(),
+    val uiPages: List<PluginUiPageContribution> = emptyList(),
+    val configFields: List<PluginConfigField> = emptyList(),
+    val update: PluginUpdateConfig = PluginUpdateConfig(),
 ) {
     fun toJsonObject(): JSONObject = JSONObject().apply {
         put("module", moduleName)
@@ -61,6 +67,10 @@ data class PluginInfo(
         put("modes", JSONArray(modes))
         put("capabilities", JSONArray(capabilities))
         put("permissions", JSONArray(permissions))
+        put("stubs", JSONArray(stubs))
+        put("hasConfig", configFields.isNotEmpty())
+        put("hasUiPage", uiPages.isNotEmpty())
+        put("updateRepo", update.repo.ifBlank { repository })
         put("loaded", loaded)
         put("available", available)
         put("installed", installed)
@@ -98,6 +108,62 @@ object PluginManager {
 
     fun registryFile(context: Context): File =
         File(pluginsRoot(context), "registry.json")
+
+    fun configDir(context: Context): File =
+        File(pluginsRoot(context), "config").apply { mkdirs() }
+
+    fun configFile(context: Context, pluginId: String): File {
+        val safeId = pluginId.trim().replace(Regex("[^A-Za-z0-9._-]"), "_").ifEmpty { "unknown" }
+        return File(configDir(context), "$safeId.json")
+    }
+
+    fun loadPluginConfig(context: Context, pluginId: String, fields: List<PluginConfigField>): Map<String, Any> {
+        val saved = PluginConfigStore.load(configFile(context, pluginId))
+        return PluginConfigStore.effectiveValues(fields, saved)
+    }
+
+    fun savePluginConfig(context: Context, pluginId: String, values: Map<String, Any>) {
+        PluginConfigStore.save(configFile(context, pluginId), values)
+    }
+
+    fun resetPluginConfig(context: Context, pluginId: String) {
+        val f = configFile(context, pluginId)
+        if (f.isFile) {
+            val _ = runCatching { f.delete() }
+        }
+    }
+
+    fun getEnabledPluginModuleNames(context: Context): Set<String> {
+        val out = linkedSetOf<String>()
+        for ((entry, manifest) in loadInstalledManifests(context)) {
+            if (!entry.enabled) continue
+            for (mod in manifest.modules) {
+                if (mod.name.isNotBlank()) out.add(mod.name)
+            }
+        }
+        return out
+    }
+
+    fun getEnabledPluginStubFiles(context: Context): List<Pair<String, File>> {
+        val out = mutableListOf<Pair<String, File>>()
+        for ((entry, manifest) in loadInstalledManifests(context)) {
+            if (!entry.enabled || manifest.stubs.isEmpty()) continue
+            val dir = File(entry.installDir)
+            val fallbackMod = manifest.modules.firstOrNull()?.name.orEmpty()
+            for (rel in manifest.stubs) {
+                if (!PluginManifestParser.isSafeRelativePath(rel)) continue
+                val f = File(dir, rel)
+                if (!f.isFile) continue
+                val guess = f.nameWithoutExtension.ifBlank { fallbackMod }
+                if (guess.isNotBlank()) out.add(guess to f)
+            }
+        }
+        return out
+    }
+
+    private fun refreshCompletionStubsQuietly(context: Context) {
+        val _ = runCatching { SplyraLuaCompletionCatalog.reloadPluginStubs(context) }
+    }
 
     /** Legacy flat ABI directory kept for backward compatibility with older imports. */
     fun pluginsDir(context: Context): File =
@@ -171,6 +237,7 @@ object PluginManager {
                         put("luaWrapper", luaWrapperPath)
                         put("installDir", dir.absolutePath)
                         put("assetsDir", assetsPath)
+                        put("configPath", configFile(context, manifest.id).absolutePath)
                     },
                 )
             }
@@ -187,7 +254,7 @@ object PluginManager {
         }.getOrDefault(false)
         if (!initOk) return false
         val syncJson = runCatching { buildNativeSyncPayloadJson(context) }.getOrDefault("[]")
-        runCatching {
+        val _ = runCatching {
             HostSandboxNative.nativeSyncPluginManifests(syncJson)
         }
         return true
@@ -229,6 +296,10 @@ object PluginManager {
                         installDir = dir.absolutePath,
                         hasManifest = true,
                         error = "",
+                        stubs = manifest.stubs,
+                        uiPages = manifest.uiPages,
+                        configFields = manifest.configFields,
+                        update = manifest.update,
                     ),
                 )
                 continue
@@ -264,6 +335,10 @@ object PluginManager {
                         installDir = dir.absolutePath,
                         hasManifest = true,
                         error = rt?.error.orEmpty(),
+                        stubs = manifest.stubs,
+                        uiPages = manifest.uiPages,
+                        configFields = manifest.configFields,
+                        update = manifest.update,
                     ),
                 )
             }
@@ -439,7 +514,7 @@ object PluginManager {
     private fun cleanupLegacyFlatSo(context: Context, moduleName: String) {
         val legacy = File(pluginsDir(context), "libsplyra_${moduleName.lowercase()}.so")
         if (legacy.isFile) {
-            runCatching { legacy.delete() }
+            val _ = runCatching { legacy.delete() }
         }
     }
 
@@ -535,6 +610,7 @@ object PluginManager {
                 )
                 upsertRegistryEntry(context, entry)
                 ensureSandboxReady(context)
+                refreshCompletionStubsQuietly(context)
 
                 val primaryMod = manifest.modules.firstOrNull()
                 val primaryPath = if (primaryMod != null) {
@@ -571,6 +647,10 @@ object PluginManager {
                     installDir = installDir.absolutePath,
                     hasManifest = true,
                     error = "",
+                    stubs = manifest.stubs,
+                    uiPages = manifest.uiPages,
+                    configFields = manifest.configFields,
+                    update = manifest.update,
                 )
             }
 
@@ -711,6 +791,7 @@ object PluginManager {
         }
         PluginRegistryStore.save(registryFile(context), updated)
         ensureSandboxReady(context)
+        refreshCompletionStubsQuietly(context)
         listPlugins(context).firstOrNull {
             it.pluginId.equals(target.id, ignoreCase = true) ||
                 it.moduleName.equals(needle, ignoreCase = true)
@@ -749,6 +830,7 @@ object PluginManager {
 
         if (deletedAny) {
             ensureSandboxReady(context)
+            refreshCompletionStubsQuietly(context)
         }
         return deletedAny
     }
