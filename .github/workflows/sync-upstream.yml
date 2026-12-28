@@ -1,0 +1,97 @@
+name: Sync Upstream
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: "Trigger APK build workflow even if already up to date"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: sync-upstream-master
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Merge upstream master and sync Spanish
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Configure git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Fetch upstream
+        run: |
+          git remote get-url upstream >/dev/null 2>&1 || git remote add upstream https://github.com/splyra-dev/Splyra.git
+          git fetch upstream master
+          echo "Upstream HEAD: $(git rev-parse upstream/master)"
+
+      - name: Merge upstream master into master
+        id: merge
+        run: |
+          set -euo pipefail
+          BEFORE="$(git rev-parse HEAD)"
+          echo "before=$BEFORE" >> "$GITHUB_OUTPUT"
+
+          if git merge-base --is-ancestor upstream/master HEAD; then
+            echo "Already up to date with upstream/master."
+          elif ! git merge --no-ff --no-edit upstream/master; then
+            echo "Clean merge failed; retrying with -X theirs (upstream wins conflicting hunks)..."
+            git merge --abort || true
+            if ! git merge --no-ff --no-edit -X theirs upstream/master; then
+              echo "Resolving remaining unmerged paths (e.g. modify/delete)..."
+              git diff --name-only --diff-filter=U -z | while IFS= read -r -d '' f; do
+                if git cat-file -e ":3:$f" 2>/dev/null; then
+                  git checkout --theirs -- "$f"
+                  git add -- "$f"
+                else
+                  git rm -f -- "$f"
+                fi
+              done
+              git commit --no-edit || true
+            fi
+          fi
+
+          # Keep Spanish strings complete and language wiring intact after merge.
+          python3 scripts/sync_es_strings.py
+
+          git add app/src/main/res app/src/main/java/com/kulipai/splyra/settings/SplyraSettings.kt scripts/sync_es_strings.py
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(i18n): sync Spanish strings with upstream"
+          fi
+
+          AFTER="$(git rev-parse HEAD)"
+          echo "after=$AFTER" >> "$GITHUB_OUTPUT"
+          if [ "$BEFORE" != "$AFTER" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Push synced master to fork
+        if: steps.merge.outputs.changed == 'true'
+        run: git push --no-follow-tags origin HEAD:master
+
+      - name: Dispatch APK build after sync
+        if: steps.merge.outputs.changed == 'true' || github.event.inputs.force_build == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh workflow run build.yml --repo "${{ github.repository }}" --ref master
+          echo "Dispatched build.yml on master."

@@ -1,0 +1,151 @@
+name: Build APKs
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-apks-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build signed release, stub & debug APKs
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: "0.17.1"
+
+      - name: Ensure Spanish locale and strings are complete
+        run: python3 scripts/sync_es_strings.py
+
+      - name: Install Android NDK & Build-Tools
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager | sort -V | tail -n 1)"
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager not found under $SDK_ROOT/cmdline-tools" >&2
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "ndk;28.2.13676358" "build-tools;37.0.0" "platforms;android-37.2"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          echo "$SDK_ROOT/build-tools/37.0.0" >> "$GITHUB_PATH"
+
+      - name: Cache LuaJIT static libraries
+        uses: actions/cache@v4
+        with:
+          path: app/src/main/native/deps/LuaJIT/libs
+          key: luajit-4abi-v1-${{ runner.os }}-${{ hashFiles('app/src/main/native/tool/build_luajit.sh') }}
+
+      - name: Build 4-ABI LuaJIT static libraries
+        run: |
+          LIBS_DIR="app/src/main/native/deps/LuaJIT/libs"
+          COUNT="$(find "$LIBS_DIR" -name libluajit.a 2>/dev/null | wc -l)"
+          if [ "$COUNT" -ge 4 ]; then
+            echo "Found cached LuaJIT static libraries ($COUNT); skipping rebuild."
+            exit 0
+          fi
+          sudo apt-get update
+          sudo apt-get install -y gcc-multilib libc6-dev-i386
+          bash app/src/main/native/tool/build_luajit.sh all
+
+      - name: Cache CI signing keystore
+        uses: actions/cache@v4
+        with:
+          path: ~/.splyra-ci-keystore
+          key: splyra-ci-keystore-v1
+
+      - name: Configure release signing keystore
+        env:
+          SIGNING_KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_B64 }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "${SIGNING_KEYSTORE_B64:-}" ]; then
+            echo "Using SIGNING_KEYSTORE_B64 secret for release signing."
+            KS_PATH="$RUNNER_TEMP/splyra-release.jks"
+            printf '%s' "$SIGNING_KEYSTORE_B64" | tr -d ' \t\r\n' | base64 -d > "$KS_PATH"
+            STORE_PASS="$SIGNING_STORE_PASSWORD"
+            KEY_ALIAS="$SIGNING_KEY_ALIAS"
+            KEY_PASS="$SIGNING_KEY_PASSWORD"
+          else
+            echo "SIGNING_KEYSTORE_B64 not set; using cached self-signed CI keystore."
+            KS_DIR="$HOME/.splyra-ci-keystore"
+            mkdir -p "$KS_DIR"
+            KS_PATH="$KS_DIR/splyra-ci.jks"
+            STORE_PASS="splyraCiKeyStore2026"
+            KEY_ALIAS="splyra-ci"
+            KEY_PASS="splyraCiKeyStore2026"
+            if [ ! -f "$KS_PATH" ]; then
+              keytool -genkeypair -v \
+                -keystore "$KS_PATH" \
+                -storetype JKS \
+                -keyalg RSA -keysize 2048 -validity 10000 \
+                -alias "$KEY_ALIAS" \
+                -storepass "$STORE_PASS" \
+                -keypass "$KEY_PASS" \
+                -dname "CN=Splyra CI,O=iNexunx,C=US"
+            fi
+          fi
+          cat > keystore.properties <<EOF
+          storeFile=$KS_PATH
+          storePassword=$STORE_PASS
+          keyAlias=$KEY_ALIAS
+          keyPassword=$KEY_PASS
+          EOF
+
+      - name: Build Release, Stub & Debug APKs
+        run: ./gradlew release buildStub :app:assembleDebug --no-daemon --stacktrace
+
+      - name: Verify Spanish resources in release APK
+        run: |
+          AAPT2="$ANDROID_HOME/build-tools/37.0.0/aapt2"
+          APK="$(ls app/release/Splyra-*.apk | grep -v -- '-stub-' | head -n 1)"
+          echo "Inspecting $APK"
+          "$AAPT2" dump resources "$APK" > "$RUNNER_TEMP/apk-resources.txt"
+          grep -E "string/lang_es" "$RUNNER_TEMP/apk-resources.txt" | head -n 5 || true
+          echo "Español string occurrences: $(grep -c "Español" "$RUNNER_TEMP/apk-resources.txt" || true)"
+
+      - name: Collect APKs and generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          mkdir -p app/release
+          for f in app/build/outputs/apk/debug/*.apk; do
+            [ -f "$f" ] || continue
+            cp -f "$f" app/release/Splyra-debug.apk
+          done
+          ls -la app/release
+          cd app/release
+          sha256sum *.apk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: splyra-apks
+          path: |
+            app/release/*.apk
+            app/release/SHA256SUMS.txt
+          if-no-files-found: error
