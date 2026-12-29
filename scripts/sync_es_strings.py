@@ -51,6 +51,21 @@ FIXED_ES_VALUES = {
     "lang_es": "Español",
 }
 
+# Values that are intentionally identical in Spanish (technical names/codes).
+KEEP_SAME_VALUES = {
+    "Material 3",
+    "DexKit",
+    "IL2CPP",
+    "Sandbox",
+    "Local",
+    "SAF",
+    "Error",
+    "OK",
+    "ID",
+    "URL",
+    "API",
+}
+
 
 def decode_android_text(raw: str) -> str:
     s = raw
@@ -245,11 +260,17 @@ def main() -> int:
             continue
         if key in existing_es:
             cand = existing_es[key]
-            if placeholders(cand) == placeholders(base_val):
+            if placeholders(cand) != placeholders(base_val):
+                fallback_keys.append(key)
+                needs_translation[key] = base_val
                 continue
-            fallback_keys.append(key)
-        else:
-            fallback_keys.append(key)
+            # Keep existing Spanish translation, but if it is still identical to
+            # English (likely an old fallback), try auto-translation.
+            if cand == base_val and base_val not in KEEP_SAME_VALUES and re.search(r"[A-Za-z]", base_val):
+                fallback_keys.append(key)
+                needs_translation[key] = base_val
+            continue
+        fallback_keys.append(key)
         needs_translation[key] = base_val
 
     translated: dict[str, str] = {}
@@ -266,10 +287,10 @@ def main() -> int:
             base_val = base_strings[key]
             if key in FIXED_ES_VALUES:
                 es_val = FIXED_ES_VALUES[key]
-            elif key in existing_es and placeholders(existing_es[key]) == placeholders(base_val):
-                es_val = existing_es[key]
             elif key in translated and placeholders(translated[key]) == placeholders(base_val):
                 es_val = translated[key]
+            elif key in existing_es and placeholders(existing_es[key]) == placeholders(base_val):
+                es_val = existing_es[key]
             else:
                 es_val = base_val
             out_lines.append(f'{indent}<string name="{key}">{encode_android_text(es_val)}</string>\n')
