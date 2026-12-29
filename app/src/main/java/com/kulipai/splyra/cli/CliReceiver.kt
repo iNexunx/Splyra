@@ -9,6 +9,8 @@ import com.kulipai.splyra.app.App
 import com.kulipai.splyra.project.DeploymentRepository
 import com.kulipai.splyra.runtime.HostSandboxNative
 import com.kulipai.splyra.runtime.HostSandboxRunner
+import com.kulipai.splyra.runtime.PluginDeliveryManager
+import com.kulipai.splyra.runtime.PluginHelperManager
 import com.kulipai.splyra.runtime.PluginManager
 import com.kulipai.splyra.runtime.SandboxEvalResult
 import com.topjohnwu.superuser.Shell
@@ -340,6 +342,67 @@ class CliReceiver : BroadcastReceiver() {
                         put("removed", removed.toJsonObject())
                     }.toString()
                     0 to payload
+                }
+                "enable", "disable" -> {
+                    val name = intent.getStringExtra("name")?.trim().orEmpty()
+                    require(name.isNotEmpty()) { "Missing 'name' extra" }
+                    val enabled = operation == "enable"
+                    val updated = PluginManager.setPluginEnabled(appContext, name, enabled).getOrThrow()
+                    val payload = JSONObject().apply {
+                        put("ok", true)
+                        put("plugin", updated.toJsonObject())
+                    }.toString()
+                    0 to payload
+                }
+                "grant", "revoke" -> {
+                    val name = intent.getStringExtra("name")?.trim().orEmpty()
+                    val permission = intent.getStringExtra("permission")?.trim().orEmpty()
+                    require(name.isNotEmpty()) { "Missing 'name' extra" }
+                    require(permission.isNotEmpty()) { "Missing 'permission' extra" }
+                    val granted = operation == "grant"
+                    val updated = PluginManager.setPluginPermission(appContext, name, permission, granted).getOrThrow()
+                    val payload = JSONObject().apply {
+                        put("ok", true)
+                        put("plugin", updated.toJsonObject())
+                    }.toString()
+                    0 to payload
+                }
+                "sync" -> {
+                    val pkg = intent.getStringExtra("package")?.trim().orEmpty()
+                    require(pkg.isNotEmpty()) { "Missing 'package' extra" }
+                    val syncRes = PluginDeliveryManager.syncTargetPlugins(appContext, App.mService, pkg)
+                    val code = if (syncRes.ok) 0 else 1
+                    code to syncRes.toJsonObject().toString()
+                }
+                "helpers" -> {
+                    val helpersArr = JSONArray(PluginHelperManager.listHelpersJson(appContext))
+                    val payload = JSONObject().apply {
+                        put("ok", true)
+                        put("helpers", helpersArr)
+                    }.toString()
+                    0 to payload
+                }
+                "helper_start" -> {
+                    val name = intent.getStringExtra("name")?.trim().orEmpty()
+                    val helperId = intent.getStringExtra("helper")?.trim().orEmpty()
+                    require(name.isNotEmpty() && helperId.isNotEmpty()) { "Missing 'name' or 'helper' extra" }
+                    val info = PluginHelperManager.startHelper(appContext, name, helperId).getOrThrow()
+                    val payload = JSONObject().apply {
+                        put("ok", true)
+                        put("helper", info.toJsonObject())
+                    }.toString()
+                    0 to payload
+                }
+                "helper_stop" -> {
+                    val name = intent.getStringExtra("name")?.trim().orEmpty()
+                    val helperId = intent.getStringExtra("helper")?.trim().orEmpty()
+                    require(name.isNotEmpty() && helperId.isNotEmpty()) { "Missing 'name' or 'helper' extra" }
+                    val stopped = PluginHelperManager.stopHelper(name, helperId)
+                    val payload = JSONObject().apply {
+                        put("ok", stopped)
+                        put("stopped", stopped)
+                    }.toString()
+                    (if (stopped) 0 else 1) to payload
                 }
                 else -> error("Unknown plugin operation: $operation")
             }

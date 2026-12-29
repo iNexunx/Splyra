@@ -77,6 +77,11 @@ Splyra/
 │   ├── splyra-hook/                          # 独立发布的 AI Skill 包（不得含指向仓库外部的相对路径）
 │   │   ├── SKILL.md
 │   │   └── references/{api.md,cheatsheet.md,test_*.lua}
+│   ├── plugins/                                # 统一 ZIP 插件协议规范、Schema 与扩展路线图
+│   │   ├── README.md
+│   │   ├── protocol-v1.md
+│   │   ├── plugin.schema.json
+│   │   └── roadmap.md
 │   └── agents/                               # 多仓库 / 多 Agent 派发规范与提示词
 ├── tests/
 │   ├── test_splyra_cli.py                    # CLI + 文档一致性 + 个人路径审计单测

@@ -10,6 +10,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const lua = @import("../head/luajit.zig");
 const bionic = @import("../head/bionic.zig");
+const jni = @import("../head/jni.zig");
 const log = @import("../libs/log.zig");
 const sync = @import("../core/sync.zig");
 const lua_engine = @import("lua_engine.zig");
@@ -103,7 +104,31 @@ pub const SplyraPluginMeta = extern struct {
 
 pub const PluginInitFn = *const fn (?*lua.lua_State, *const SplyraHostApi, [*:0]const u8) callconv(.c) c_int;
 pub const PluginMetaFn = *const fn () callconv(.c) ?*const SplyraPluginMeta;
+pub const PluginManifestJsonFn = *const fn () callconv(.c) ?[*:0]const u8;
 pub const PluginDeinitFn = *const fn () callconv(.c) void;
+
+pub const ModuleKind = enum(u8) {
+    native = 0,
+    lua = 1,
+    hybrid = 2,
+
+    fn asString(self: ModuleKind) []const u8 {
+        return switch (self) {
+            .native => "native",
+            .lua => "lua",
+            .hybrid => "hybrid",
+        };
+    }
+
+    fn fromString(s: []const u8) ModuleKind {
+        if (std.ascii.eqlIgnoreCase(s, "lua")) return .lua;
+        if (std.ascii.eqlIgnoreCase(s, "hybrid")) return .hybrid;
+        return .native;
+    }
+};
+
+pub const MODE_SANDBOX: u8 = 1 << 0;
+pub const MODE_INJECT: u8 = 1 << 1;
 
 // ==================== Host ABI 回调实现 ====================
 
@@ -286,17 +311,22 @@ var g_host_api: SplyraHostApi = .{
 
 // ==================== 搜索路径与已加载插件状态 ====================
 
-const MAX_PLUGINS = 32;
+const MAX_PLUGINS = 64;
 const BUILTIN_PLUGIN_NAMES = [_][]const u8{ "Emu", "Ebpf", "Trace" };
 
 const PluginRecord = struct {
     in_use: bool = false,
     loaded: bool = false,
     available: bool = false,
+    enabled: bool = true,
+    preload: bool = true,
+    from_manifest: bool = false,
+    kind: ModuleKind = .native,
+    modes_mask: u8 = MODE_SANDBOX | MODE_INJECT,
     abi_version: u32 = ABI_VERSION,
     mod_buf: [64]u8 = @splat(0),
     mod_len: usize = 0,
-    id_buf: [64]u8 = @splat(0),
+    id_buf: [128]u8 = @splat(0),
     id_len: usize = 0,
     ver_buf: [32]u8 = @splat(0),
     ver_len: usize = 0,
@@ -304,6 +334,16 @@ const PluginRecord = struct {
     desc_len: usize = 0,
     path_buf: [512]u8 = @splat(0),
     path_len: usize = 0,
+    lua_entry_buf: [512]u8 = @splat(0),
+    lua_entry_len: usize = 0,
+    lua_wrapper_buf: [512]u8 = @splat(0),
+    lua_wrapper_len: usize = 0,
+    install_dir_buf: [512]u8 = @splat(0),
+    install_dir_len: usize = 0,
+    assets_dir_buf: [512]u8 = @splat(0),
+    assets_dir_len: usize = 0,
+    config_path_buf: [512]u8 = @splat(0),
+    config_path_len: usize = 0,
     err_buf: [192]u8 = @splat(0),
     err_len: usize = 0,
     dl_handle: ?*anyopaque = null,
@@ -324,6 +364,21 @@ const PluginRecord = struct {
     fn path(self: *const PluginRecord) []const u8 {
         return self.path_buf[0..self.path_len];
     }
+    fn luaEntry(self: *const PluginRecord) []const u8 {
+        return self.lua_entry_buf[0..self.lua_entry_len];
+    }
+    fn luaWrapper(self: *const PluginRecord) []const u8 {
+        return self.lua_wrapper_buf[0..self.lua_wrapper_len];
+    }
+    fn installDir(self: *const PluginRecord) []const u8 {
+        return self.install_dir_buf[0..self.install_dir_len];
+    }
+    fn assetsDir(self: *const PluginRecord) []const u8 {
+        return self.assets_dir_buf[0..self.assets_dir_len];
+    }
+    fn configPath(self: *const PluginRecord) []const u8 {
+        return self.config_path_buf[0..self.config_path_len];
+    }
     fn errMsg(self: *const PluginRecord) []const u8 {
         return self.err_buf[0..self.err_len];
     }
@@ -335,6 +390,9 @@ var g_plugin_dir_len: usize = 0;
 var g_native_lib_dir_buf: [512]u8 = @splat(0);
 var g_native_lib_dir_len: usize = 0;
 var g_plugins: [MAX_PLUGINS]PluginRecord = @splat(.{});
+var g_evict_mods: [MAX_PLUGINS][64]u8 = @splat(@splat(0));
+var g_evict_lens: [MAX_PLUGINS]usize = @splat(0);
+var g_evict_count: usize = 0;
 
 fn copyToBuf(dst: []u8, src: []const u8) usize {
     const n = @min(src.len, dst.len);
@@ -570,6 +628,296 @@ fn markNativePluginInLua(L: ?*lua.lua_State, mod_name: []const u8) void {
     lua.lua_rawset(L, -3);
 }
 
+fn readFileAlloc(file_path: []const u8, max_bytes: usize) ?[]u8 {
+    if (file_path.len == 0 or file_path.len >= 511) return null;
+    var pz: [512:0]u8 = @splat(0);
+    @memcpy(pz[0..file_path.len], file_path);
+    pz[file_path.len] = 0;
+
+    const open_rc = std.os.linux.openat(
+        std.os.linux.AT.FDCWD,
+        @ptrCast(&pz),
+        .{ .ACCMODE = .RDONLY, .CLOEXEC = true },
+        0,
+    );
+    if (std.os.linux.errno(open_rc) != .SUCCESS) return null;
+    const fd: i32 = @intCast(open_rc);
+    defer _ = std.os.linux.close(fd);
+
+    var out: std.ArrayList(u8) = .empty;
+    var chunk: [8192]u8 = undefined;
+    while (true) {
+        const n = std.os.linux.read(fd, &chunk, chunk.len);
+        const err = std.os.linux.errno(n);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) {
+            out.deinit(alloc);
+            return null;
+        }
+        if (n == 0) break;
+        if (out.items.len + n > max_bytes) {
+            out.deinit(alloc);
+            return null;
+        }
+        out.appendSlice(alloc, chunk[0..n]) catch {
+            out.deinit(alloc);
+            return null;
+        };
+    }
+    return out.toOwnedSlice(alloc) catch null;
+}
+
+fn isBuiltinName(name: []const u8) bool {
+    for (BUILTIN_PLUGIN_NAMES) |b| {
+        if (std.mem.eql(u8, b, name)) return true;
+    }
+    return false;
+}
+
+fn pushPluginContextTable(L: ?*lua.lua_State, rec: *const PluginRecord) void {
+    lua.lua_createtable(L, 0, 5);
+    const tbl = lua.lua_gettop(L);
+
+    const pid = if (rec.id_len > 0) rec.pluginId() else rec.modName();
+    lua.lua_pushlstring(L, pid.ptr, pid.len);
+    lua.lua_setfield(L, tbl, "pluginId");
+
+    const mod_s = rec.modName();
+    lua.lua_pushlstring(L, mod_s.ptr, mod_s.len);
+    lua.lua_setfield(L, tbl, "module");
+
+    const idir = rec.installDir();
+    lua.lua_pushlstring(L, idir.ptr, idir.len);
+    lua.lua_setfield(L, tbl, "installDir");
+
+    const adir = rec.assetsDir();
+    lua.lua_pushlstring(L, adir.ptr, adir.len);
+    lua.lua_setfield(L, tbl, "assetsDir");
+
+    const cpath = rec.configPath();
+    lua.lua_pushlstring(L, cpath.ptr, cpath.len);
+    lua.lua_setfield(L, tbl, "configPath");
+}
+
+fn jsonString(obj: std.json.ObjectMap, key: []const u8) []const u8 {
+    const val = obj.get(key) orelse return "";
+    return switch (val) {
+        .string => |s| s,
+        else => "",
+    };
+}
+
+fn jsonBool(obj: std.json.ObjectMap, key: []const u8, default_val: bool) bool {
+    const val = obj.get(key) orelse return default_val;
+    return switch (val) {
+        .bool => |b| b,
+        else => default_val,
+    };
+}
+
+fn jsonU32(obj: std.json.ObjectMap, key: []const u8, default_val: u32) u32 {
+    const val = obj.get(key) orelse return default_val;
+    return switch (val) {
+        .integer => |i| if (i > 0) @intCast(@min(i, std.math.maxInt(u32))) else default_val,
+        else => default_val,
+    };
+}
+
+fn jsonModesMask(obj: std.json.ObjectMap) u8 {
+    const val = obj.get("modes") orelse return MODE_SANDBOX | MODE_INJECT;
+    const arr = switch (val) {
+        .array => |a| a.items,
+        else => return MODE_SANDBOX | MODE_INJECT,
+    };
+    var mask: u8 = 0;
+    for (arr) |item| {
+        if (item == .string) {
+            if (std.ascii.eqlIgnoreCase(item.string, "sandbox")) mask |= MODE_SANDBOX;
+            if (std.ascii.eqlIgnoreCase(item.string, "inject")) mask |= MODE_INJECT;
+        }
+    }
+    return if (mask == 0) MODE_SANDBOX else mask;
+}
+
+fn queueEvictLocked(mod_name: []const u8) void {
+    if (mod_name.len == 0 or mod_name.len > 64) return;
+    if (g_evict_count >= MAX_PLUGINS) return;
+    g_evict_lens[g_evict_count] = copyToBuf(&g_evict_mods[g_evict_count], mod_name);
+    g_evict_count += 1;
+}
+
+/// 同步宿主解析好的 Plugin Protocol v1 模块清单（纯 Lua / Native / Hybrid）
+pub fn syncManifestsJson(json_bytes: []const u8) void {
+    if (json_bytes.len == 0) return;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, json_bytes, .{
+        .ignore_unknown_fields = true,
+    }) catch return;
+    defer parsed.deinit();
+
+    const arr = switch (parsed.value) {
+        .array => |a| a.items,
+        else => return,
+    };
+
+    var seen_flags: [MAX_PLUGINS]bool = @splat(false);
+
+    g_state_lock.lock();
+    defer g_state_lock.unlock();
+
+    for (arr) |item| {
+        const obj = switch (item) {
+            .object => |o| o,
+            else => continue,
+        };
+        const mod_name = jsonString(obj, "module");
+        if (mod_name.len == 0 or mod_name.len > 64) continue;
+        const rec = findOrAllocRecordLocked(mod_name) orelse continue;
+        const rec_idx = (@intFromPtr(rec) - @intFromPtr(&g_plugins[0])) / @sizeOf(PluginRecord);
+        if (rec_idx < MAX_PLUGINS) seen_flags[rec_idx] = true;
+
+        const new_so = jsonString(obj, "soPath");
+        const new_enabled = jsonBool(obj, "enabled", true);
+        const new_kind = ModuleKind.fromString(jsonString(obj, "kind"));
+        const new_modes_mask = jsonModesMask(obj);
+        const same_loaded_native = rec.loaded and rec.enabled and new_enabled and
+            rec.kind == new_kind and rec.modes_mask == new_modes_mask and
+            (new_kind == .lua or std.mem.eql(u8, rec.path(), new_so));
+
+        if (new_enabled != rec.enabled or rec.modes_mask != new_modes_mask) {
+            queueEvictLocked(mod_name);
+        }
+        if (!same_loaded_native and rec.loaded) {
+            rec.loaded = false;
+            rec.available = false;
+            queueEvictLocked(mod_name);
+        }
+
+        rec.from_manifest = true;
+        rec.enabled = new_enabled;
+        rec.preload = jsonBool(obj, "preload", true);
+        rec.kind = new_kind;
+        rec.modes_mask = new_modes_mask;
+        rec.abi_version = jsonU32(obj, "abiVersion", ABI_VERSION);
+
+        const pid = jsonString(obj, "pluginId");
+        rec.id_len = copyToBuf(&rec.id_buf, if (pid.len > 0) pid else mod_name);
+        rec.ver_len = copyToBuf(&rec.ver_buf, jsonString(obj, "version"));
+        rec.desc_len = copyToBuf(&rec.desc_buf, jsonString(obj, "description"));
+        rec.path_len = copyToBuf(&rec.path_buf, new_so);
+        rec.lua_entry_len = copyToBuf(&rec.lua_entry_buf, jsonString(obj, "luaEntry"));
+        rec.lua_wrapper_len = copyToBuf(&rec.lua_wrapper_buf, jsonString(obj, "luaWrapper"));
+        rec.install_dir_len = copyToBuf(&rec.install_dir_buf, jsonString(obj, "installDir"));
+        rec.assets_dir_len = copyToBuf(&rec.assets_dir_buf, jsonString(obj, "assetsDir"));
+        rec.config_path_len = copyToBuf(&rec.config_path_buf, jsonString(obj, "configPath"));
+        if (!new_enabled) {
+            rec.err_len = copyToBuf(&rec.err_buf, "plugin is disabled");
+        } else if (!same_loaded_native) {
+            rec.err_len = 0;
+        }
+    }
+
+    // Remove stale manifest-driven entries that were uninstalled
+    for (&g_plugins, 0..) |*rec, i| {
+        if (!rec.in_use or !rec.from_manifest or seen_flags[i]) continue;
+        const mname = rec.modName();
+        queueEvictLocked(mname);
+        if (isBuiltinName(mname)) {
+            rec.from_manifest = false;
+            rec.enabled = true;
+            rec.kind = .native;
+            rec.modes_mask = MODE_SANDBOX | MODE_INJECT;
+            rec.loaded = false;
+            rec.available = false;
+            rec.path_len = 0;
+            rec.lua_entry_len = 0;
+            rec.lua_wrapper_len = 0;
+            rec.install_dir_len = 0;
+            rec.assets_dir_len = 0;
+            rec.config_path_len = 0;
+            rec.id_len = 0;
+            rec.ver_len = 0;
+            rec.desc_len = 0;
+            rec.err_len = 0;
+        } else {
+            rec.* = .{};
+        }
+    }
+}
+
+/// 刷新当前 Lua 状态中的 `package.preload` 注册，并驱逐被禁用/卸载的模块缓存
+pub fn refreshLuaPreloads(L: ?*lua.lua_State) void {
+    const top = lua.lua_gettop(L);
+    defer lua.lua_settop(L, top);
+
+    _ = lua.lua_getglobal(L, "package");
+    if (!lua.lua_istable(L, -1)) return;
+    const pkg_idx = lua.lua_gettop(L);
+    lua.lua_getfield(L, pkg_idx, "preload");
+    if (!lua.lua_istable(L, -1)) return;
+    const preload_idx = lua.lua_gettop(L);
+    lua.lua_getfield(L, pkg_idx, "loaded");
+    const loaded_idx = if (lua.lua_istable(L, -1)) lua.lua_gettop(L) else 0;
+
+    g_state_lock.lock();
+    const snapshot = g_plugins;
+    const evict_n = g_evict_count;
+    const evict_copy = g_evict_mods;
+    const evict_lens_copy = g_evict_lens;
+    g_evict_count = 0;
+    g_state_lock.unlock();
+
+    if (loaded_idx != 0) {
+        for (0..evict_n) |i| {
+            const name = evict_copy[i][0..evict_lens_copy[i]];
+            lua.lua_pushlstring(L, name.ptr, name.len);
+            lua.lua_pushnil(L);
+            lua.lua_rawset(L, loaded_idx);
+        }
+    }
+
+    for (&snapshot) |*rec| {
+        if (!rec.in_use) continue;
+        if (!rec.preload and rec.from_manifest) continue;
+        const mname = rec.modName();
+        if (mname.len == 0 or mname.len >= 64) continue;
+        lua.lua_pushlstring(L, mname.ptr, mname.len);
+        lua.lua_pushcfunction(L, l_plugin_preload_loader);
+        lua.lua_rawset(L, preload_idx);
+    }
+}
+
+fn loadLuaChunkFile(L: ?*lua.lua_State, file_path: []const u8, nargs: c_int) ?[]const u8 {
+    const bytes = readFileAlloc(file_path, 4 * 1024 * 1024) orelse return "cannot read Lua plugin script";
+    defer alloc.free(bytes);
+
+    var chunk_buf: [520:0]u8 = @splat(0);
+    const cn = @min(file_path.len, chunk_buf.len - 2);
+    chunk_buf[0] = '@';
+    if (cn > 0) @memcpy(chunk_buf[1..][0..cn], file_path[0..cn]);
+    chunk_buf[1 + cn] = 0;
+
+    const load_rc = lua.luaL_loadbuffer(L, bytes.ptr, bytes.len, @ptrCast(&chunk_buf));
+    if (load_rc != lua.LUA_OK) {
+        var elen: usize = 0;
+        const ep = lua.lua_tolstring(L, -1, &elen);
+        lua.lua_pop(L, 1);
+        return if (ep != null and elen > 0) ep[0..@min(elen, 180)] else "Lua syntax error in plugin";
+    }
+
+    // Move loaded chunk below nargs
+    if (nargs > 0) {
+        lua.lua_insert(L, -(nargs + 1));
+    }
+
+    if (lua.lua_pcall(L, nargs, 1, 0) != lua.LUA_OK) {
+        var elen: usize = 0;
+        const ep = lua.lua_tolstring(L, -1, &elen);
+        lua.lua_pop(L, 1);
+        return if (ep != null and elen > 0) ep[0..@min(elen, 180)] else "Lua runtime error in plugin";
+    }
+    return null;
+}
+
 fn loadPluginAndPush(L: ?*lua.lua_State, mod_name: []const u8, explicit_path: ?[]const u8) c_int {
     var mod_z: [65:0]u8 = @splat(0);
     if (mod_name.len == 0 or mod_name.len > 64) {
@@ -578,10 +926,74 @@ fn loadPluginAndPush(L: ?*lua.lua_State, mod_name: []const u8, explicit_path: ?[
     @memcpy(mod_z[0..mod_name.len], mod_name);
     mod_z[mod_name.len] = 0;
 
+    // Snapshot manifest record if present
+    var rec_snap: PluginRecord = .{};
+    var has_manifest = false;
+    g_state_lock.lock();
+    for (&g_plugins) |*rec| {
+        if (rec.in_use and std.mem.eql(u8, rec.modName(), mod_name)) {
+            rec_snap = rec.*;
+            has_manifest = rec.from_manifest;
+            break;
+        }
+    }
+    g_state_lock.unlock();
+
+    if (explicit_path == null and has_manifest) {
+        if (!rec_snap.enabled) {
+            recordLoadFailure(mod_name, rec_snap.path(), "plugin is disabled");
+            return pushUnavailableStub(L, mod_name, "plugin is disabled");
+        }
+        const cur_mode_bit: u8 = if (getRuntimeMode() == RUNTIME_SANDBOX) MODE_SANDBOX else MODE_INJECT;
+        if ((rec_snap.modes_mask & cur_mode_bit) == 0) {
+            const msg = "plugin does not support current runtime mode";
+            recordLoadFailure(mod_name, rec_snap.path(), msg);
+            return pushUnavailableStub(L, mod_name, msg);
+        }
+
+        // Pure-Lua plugin module
+        if (rec_snap.kind == .lua) {
+            const entry_path = rec_snap.luaEntry();
+            if (entry_path.len == 0) {
+                recordLoadFailure(mod_name, "", "missing lua entry path");
+                return pushUnavailableStub(L, mod_name, "missing lua entry path");
+            }
+            const top_before = lua.lua_gettop(L);
+            pushPluginContextTable(L, &rec_snap);
+            if (loadLuaChunkFile(L, entry_path, 1)) |err_msg| {
+                lua.lua_settop(L, top_before);
+                recordLoadFailure(mod_name, entry_path, err_msg);
+                return pushUnavailableStub(L, mod_name, err_msg);
+            }
+            if (lua.lua_isnil(L, -1)) {
+                lua.lua_pop(L, 1);
+                lua.lua_createtable(L, 0, 1);
+                lua.lua_pushboolean(L, 1);
+                lua.lua_setfield(L, -2, "available");
+            }
+            g_state_lock.lock();
+            if (findOrAllocRecordLocked(mod_name)) |rec| {
+                rec.loaded = true;
+                rec.available = true;
+                rec.path_len = copyToBuf(&rec.path_buf, entry_path);
+                rec.err_len = 0;
+            }
+            g_state_lock.unlock();
+            return 1;
+        }
+    }
+
+    const manifest_so: ?[]const u8 = if (explicit_path != null)
+        explicit_path
+    else if (has_manifest and rec_snap.path_len > 0)
+        rec_snap.path()
+    else
+        null;
+
     var path_buf: [512:0]u8 = @splat(0);
-    const path_z = resolvePluginSoPath(mod_name, explicit_path, &path_buf) orelse {
+    const path_z = resolvePluginSoPath(mod_name, manifest_so, &path_buf) orelse {
         const msg = if (explicit_path != null) "explicit plugin path invalid or not found" else "plugin .so not installed";
-        recordLoadFailure(mod_name, explicit_path orelse "", msg);
+        recordLoadFailure(mod_name, manifest_so orelse "", msg);
         return pushUnavailableStub(L, mod_name, msg);
     };
     const path_slice = std.mem.span(path_z);
@@ -625,6 +1037,21 @@ fn loadPluginAndPush(L: ?*lua.lua_State, mod_name: []const u8, explicit_path: ?[
         lua.lua_settop(L, top_before);
         recordLoadFailure(mod_name, path_slice, "splyra_plugin_init returned failure");
         return pushUnavailableStub(L, mod_name, "splyra_plugin_init returned failure");
+    }
+
+    // Hybrid plugin: optionally invoke luaWrapper(nativeTable, ctxTable)
+    if (has_manifest and rec_snap.kind == .hybrid and rec_snap.lua_wrapper_len > 0) {
+        const native_idx = lua.lua_gettop(L);
+        lua.lua_pushvalue(L, native_idx);
+        pushPluginContextTable(L, &rec_snap);
+        if (loadLuaChunkFile(L, rec_snap.luaWrapper(), 2)) |err_msg| {
+            lua.lua_settop(L, native_idx);
+            log.printRaw(log.PRIO_WARN, TAG, err_msg);
+        } else if (lua.lua_isnil(L, -1)) {
+            lua.lua_pop(L, 1); // keep original native table
+        } else {
+            lua.lua_remove(L, native_idx); // replace native table with wrapper result
+        }
     }
 
     recordLoadSuccess(mod_name, path_slice, meta_ptr, handle, deinit_fn);
@@ -856,6 +1283,384 @@ fn scanDirForPlugins(L: ?*lua.lua_State, preload_idx: c_int, dir_path: []const u
     }
 }
 
+// ==================== Host Helper JNI 桥接（exports.helpers） ====================
+
+var g_helper_bridge_lock: sync.SpinLock = .{};
+var g_helper_vm: [*c]jni.JavaVM = null;
+var g_helper_cls: jni.jclass = null;
+var g_mid_helper_start: jni.jmethodID = null;
+var g_mid_helper_stop: jni.jmethodID = null;
+var g_mid_helper_list: jni.jmethodID = null;
+var g_mid_helper_exec: jni.jmethodID = null;
+
+fn clearHelperJniException(env: [*c]jni.JNIEnv) void {
+    if (env.*.*.ExceptionCheck) |exc_check| {
+        if (exc_check(env) != 0) {
+            if (env.*.*.ExceptionClear) |exc_clear| exc_clear(env);
+        }
+    }
+}
+
+pub fn initHostHelperBridge(vm: [*c]jni.JavaVM, env: [*c]jni.JNIEnv, is_host_app: bool) void {
+    if (vm == null or env == null or !is_host_app) return;
+    const find_class = env.*.*.FindClass orelse return;
+    const new_global_ref = env.*.*.NewGlobalRef orelse return;
+    const get_static_method = env.*.*.GetStaticMethodID orelse return;
+
+    const local_cls = find_class(env, "com/kulipai/splyra/runtime/PluginHelperManager");
+    if (local_cls == null) {
+        clearHelperJniException(env);
+        return;
+    }
+    defer if (env.*.*.DeleteLocalRef) |del_ref| del_ref(env, local_cls);
+
+    const mid_start = get_static_method(
+        env,
+        local_cls,
+        "nativeBridgeStartHelper",
+        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+    );
+    const mid_stop = get_static_method(
+        env,
+        local_cls,
+        "nativeBridgeStopHelper",
+        "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+    );
+    const mid_list = get_static_method(
+        env,
+        local_cls,
+        "nativeBridgeListHelpers",
+        "()Ljava/lang/String;",
+    );
+    const mid_exec = get_static_method(
+        env,
+        local_cls,
+        "nativeBridgeExecHelper",
+        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)Ljava/lang/String;",
+    );
+    if (mid_start == null or mid_stop == null or mid_list == null or mid_exec == null) {
+        clearHelperJniException(env);
+        return;
+    }
+
+    const global_cls = new_global_ref(env, local_cls);
+    if (global_cls == null) {
+        clearHelperJniException(env);
+        return;
+    }
+
+    g_helper_bridge_lock.lock();
+    const old_cls = g_helper_cls;
+    g_helper_vm = vm;
+    g_helper_cls = global_cls;
+    g_mid_helper_start = mid_start;
+    g_mid_helper_stop = mid_stop;
+    g_mid_helper_list = mid_list;
+    g_mid_helper_exec = mid_exec;
+    g_helper_bridge_lock.unlock();
+
+    if (old_cls != null) {
+        if (env.*.*.DeleteGlobalRef) |del_gref| del_gref(env, old_cls);
+    }
+}
+
+fn acquireHelperBridgeEnv(vm: [*c]jni.JavaVM) ?[*c]jni.JNIEnv {
+    if (vm == null) return null;
+    const get_env = vm.*.*.GetEnv orelse return null;
+    var raw_env: ?*anyopaque = null;
+    if (get_env(vm, &raw_env, jni.JNI_VERSION_1_6) == jni.JNI_OK and raw_env != null) {
+        return @as([*c]jni.JNIEnv, @ptrCast(@alignCast(raw_env.?)));
+    }
+    const attach = vm.*.*.AttachCurrentThreadAsDaemon orelse return null;
+    var attached: [*c]jni.JNIEnv = null;
+    if (attach(vm, &attached, null) == jni.JNI_OK and attached != null) {
+        return attached;
+    }
+    return null;
+}
+
+fn copyJStringOwned(env: [*c]jni.JNIEnv, jstr: jni.jstring) ?[]u8 {
+    if (jstr == null) return null;
+    defer if (env.*.*.DeleteLocalRef) |del_ref| del_ref(env, jstr);
+    const get_chars = env.*.*.GetStringUTFChars orelse return null;
+    const rel_chars = env.*.*.ReleaseStringUTFChars orelse return null;
+    const c_ptr = get_chars(env, jstr, null) orelse return null;
+    defer rel_chars(env, jstr, c_ptr);
+    const slice = std.mem.span(@as([*:0]const u8, @ptrCast(c_ptr)));
+    return alloc.dupe(u8, slice) catch null;
+}
+
+fn buildArgsJsonFromLua(L: ?*lua.lua_State, idx: c_int) []u8 {
+    if (lua.lua_gettop(L) < idx or !lua.lua_istable(L, idx)) {
+        return alloc.dupe(u8, "[]") catch &.{};
+    }
+    var out: std.ArrayList(u8) = .empty;
+    out.append(alloc, '[') catch return out.toOwnedSlice(alloc) catch &.{};
+    const n: c_int = @intCast(lua.lua_objlen(L, idx));
+    var first = true;
+    var i: c_int = 1;
+    while (i <= n) : (i += 1) {
+        lua.lua_rawgeti(L, idx, i);
+        var slen: usize = 0;
+        const sptr = lua.lua_tolstring(L, -1, &slen);
+        if (sptr != null) {
+            if (!first) out.append(alloc, ',') catch {};
+            first = false;
+            writeJsonString(&out, alloc, sptr[0..slen]) catch {};
+        }
+        lua.lua_pop(L, 1);
+    }
+    out.append(alloc, ']') catch {};
+    return out.toOwnedSlice(alloc) catch &.{};
+}
+
+fn pushJsonValueToLua(L: ?*lua.lua_State, val: std.json.Value) void {
+    switch (val) {
+        .null => lua.lua_pushnil(L),
+        .bool => |b| lua.lua_pushboolean(L, if (b) 1 else 0),
+        .integer => |n| lua.lua_pushinteger(L, @intCast(n)),
+        .float => |f| lua.lua_pushnumber(L, f),
+        .number_string => |s| lua.lua_pushlstring(L, s.ptr, s.len),
+        .string => |s| lua.lua_pushlstring(L, s.ptr, s.len),
+        .array => |arr| {
+            lua.lua_createtable(L, @intCast(arr.items.len), 0);
+            const t = lua.lua_gettop(L);
+            for (arr.items, 0..) |item, i| {
+                pushJsonValueToLua(L, item);
+                lua.lua_rawseti(L, t, @intCast(i + 1));
+            }
+        },
+        .object => |obj| {
+            lua.lua_createtable(L, 0, @intCast(obj.count()));
+            const t = lua.lua_gettop(L);
+            var it = obj.iterator();
+            while (it.next()) |entry| {
+                lua.lua_pushlstring(L, entry.key_ptr.ptr, entry.key_ptr.len);
+                pushJsonValueToLua(L, entry.value_ptr.*);
+                lua.lua_rawset(L, t);
+            }
+        },
+    }
+}
+
+fn callHelperBridgeStartStopExec(
+    kind: enum { start, stop, exec },
+    plugin_id: []const u8,
+    helper_id: []const u8,
+    args_json: []const u8,
+    timeout_ms: i32,
+) ?[]u8 {
+    g_helper_bridge_lock.lock();
+    const vm = g_helper_vm;
+    const cls = g_helper_cls;
+    const mid = switch (kind) {
+        .start => g_mid_helper_start,
+        .stop => g_mid_helper_stop,
+        .exec => g_mid_helper_exec,
+    };
+    g_helper_bridge_lock.unlock();
+    if (vm == null or cls == null or mid == null) return null;
+
+    const env = acquireHelperBridgeEnv(vm) orelse return null;
+    const new_str = env.*.*.NewStringUTF orelse return null;
+    const call_static = env.*.*.CallStaticObjectMethodA orelse return null;
+
+    const pid_z = alloc.dupeSentinel(u8, plugin_id, 0) catch return null;
+    defer alloc.free(pid_z);
+    const hid_z = alloc.dupeSentinel(u8, helper_id, 0) catch return null;
+    defer alloc.free(hid_z);
+    const jpid = new_str(env, pid_z.ptr);
+    const jhid = new_str(env, hid_z.ptr);
+    if (jpid == null or jhid == null) {
+        clearHelperJniException(env);
+        return null;
+    }
+    defer {
+        if (env.*.*.DeleteLocalRef) |del_ref| {
+            del_ref(env, jpid);
+            del_ref(env, jhid);
+        }
+    }
+
+    var jargs: jni.jstring = null;
+    if (kind != .stop) {
+        const args_z = alloc.dupeSentinel(u8, args_json, 0) catch return null;
+        defer alloc.free(args_z);
+        jargs = new_str(env, args_z.ptr);
+        if (jargs == null) {
+            clearHelperJniException(env);
+            return null;
+        }
+    }
+    defer if (jargs != null) {
+        if (env.*.*.DeleteLocalRef) |del_ref| del_ref(env, jargs);
+    };
+
+    var jvals: [4]jni.jvalue = undefined;
+    jvals[0] = .{ .l = jpid };
+    jvals[1] = .{ .l = jhid };
+    jvals[2] = .{ .l = jargs };
+    jvals[3] = .{ .i = timeout_ms };
+
+    const res_obj = call_static(env, cls, mid, &jvals);
+    if (env.*.*.ExceptionCheck) |exc_check| {
+        if (exc_check(env) != 0) {
+            clearHelperJniException(env);
+            return null;
+        }
+    }
+    return copyJStringOwned(env, res_obj);
+}
+
+fn callHelperBridgeList() ?[]u8 {
+    g_helper_bridge_lock.lock();
+    const vm = g_helper_vm;
+    const cls = g_helper_cls;
+    const mid = g_mid_helper_list;
+    g_helper_bridge_lock.unlock();
+    if (vm == null or cls == null or mid == null) return null;
+
+    const env = acquireHelperBridgeEnv(vm) orelse return null;
+    const call_static = env.*.*.CallStaticObjectMethodA orelse return null;
+    var empty: [1]jni.jvalue = undefined;
+    const res_obj = call_static(env, cls, mid, &empty);
+    if (env.*.*.ExceptionCheck) |exc_check| {
+        if (exc_check(env) != 0) {
+            clearHelperJniException(env);
+            return null;
+        }
+    }
+    return copyJStringOwned(env, res_obj);
+}
+
+fn l_splyra_start_helper(L: ?*lua.lua_State) callconv(.c) c_int {
+    var plen: usize = 0;
+    const pptr = lua.luaL_checklstring(L, 1, &plen);
+    var hlen: usize = 0;
+    const hptr = lua.luaL_checklstring(L, 2, &hlen);
+    const args_json = buildArgsJsonFromLua(L, 3);
+    defer if (args_json.len > 0) alloc.free(args_json);
+
+    const raw = callHelperBridgeStartStopExec(.start, pptr[0..plen], hptr[0..hlen], args_json, 0) orelse {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "helpers require Host Sandbox bridge");
+        return 2;
+    };
+    defer alloc.free(raw);
+
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{ .ignore_unknown_fields = true }) catch {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "invalid helper bridge response");
+        return 2;
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "unexpected helper bridge response");
+        return 2;
+    }
+    const obj = parsed.value.object;
+    if (jsonBool(obj, "ok", false)) {
+        if (obj.get("helper")) |h| {
+            pushJsonValueToLua(L, h);
+        } else {
+            lua.lua_createtable(L, 0, 0);
+        }
+        return 1;
+    }
+    const err = jsonString(obj, "error");
+    lua.lua_pushnil(L);
+    if (err.len > 0) lua.lua_pushlstring(L, err.ptr, err.len) else lua.lua_pushstring(L, "start helper failed");
+    return 2;
+}
+
+fn l_splyra_stop_helper(L: ?*lua.lua_State) callconv(.c) c_int {
+    var plen: usize = 0;
+    const pptr = lua.luaL_checklstring(L, 1, &plen);
+    var hlen: usize = 0;
+    const hptr = lua.luaL_checklstring(L, 2, &hlen);
+
+    const raw = callHelperBridgeStartStopExec(.stop, pptr[0..plen], hptr[0..hlen], "", 0) orelse {
+        lua.lua_pushboolean(L, 0);
+        lua.lua_pushstring(L, "helpers require Host Sandbox bridge");
+        return 2;
+    };
+    defer alloc.free(raw);
+
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{ .ignore_unknown_fields = true }) catch {
+        lua.lua_pushboolean(L, 0);
+        lua.lua_pushstring(L, "invalid helper bridge response");
+        return 2;
+    };
+    defer parsed.deinit();
+    if (parsed.value == .object and jsonBool(parsed.value.object, "ok", false)) {
+        lua.lua_pushboolean(L, 1);
+        return 1;
+    }
+    const err = if (parsed.value == .object) jsonString(parsed.value.object, "error") else "";
+    lua.lua_pushboolean(L, 0);
+    if (err.len > 0) lua.lua_pushlstring(L, err.ptr, err.len) else lua.lua_pushstring(L, "helper not running");
+    return 2;
+}
+
+fn l_splyra_helpers(L: ?*lua.lua_State) callconv(.c) c_int {
+    const raw = callHelperBridgeList() orelse {
+        lua.lua_createtable(L, 0, 0);
+        return 1;
+    };
+    defer alloc.free(raw);
+
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{ .ignore_unknown_fields = true }) catch {
+        lua.lua_createtable(L, 0, 0);
+        return 1;
+    };
+    defer parsed.deinit();
+    pushJsonValueToLua(L, parsed.value);
+    return 1;
+}
+
+fn l_splyra_exec_helper(L: ?*lua.lua_State) callconv(.c) c_int {
+    var plen: usize = 0;
+    const pptr = lua.luaL_checklstring(L, 1, &plen);
+    var hlen: usize = 0;
+    const hptr = lua.luaL_checklstring(L, 2, &hlen);
+    const args_json = buildArgsJsonFromLua(L, 3);
+    defer if (args_json.len > 0) alloc.free(args_json);
+    const timeout_ms: i32 = if (lua.lua_gettop(L) >= 4 and lua.lua_type(L, 4) == lua.LUA_TNUMBER)
+        @intCast(lua.lua_tointeger(L, 4))
+    else
+        15000;
+
+    const raw = callHelperBridgeStartStopExec(.exec, pptr[0..plen], hptr[0..hlen], args_json, timeout_ms) orelse {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "helpers require Host Sandbox bridge");
+        return 2;
+    };
+    defer alloc.free(raw);
+
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{ .ignore_unknown_fields = true }) catch {
+        lua.lua_pushnil(L);
+        lua.lua_pushstring(L, "invalid helper bridge response");
+        return 2;
+    };
+    defer parsed.deinit();
+    if (parsed.value == .object and jsonBool(parsed.value.object, "ok", false)) {
+        const obj = parsed.value.object;
+        const code_i = if (obj.get("exitCode")) |cv| switch (cv) {
+            .integer => |n| @as(lua.lua_Integer, @intCast(n)),
+            else => @as(lua.lua_Integer, 0),
+        } else 0;
+        const output = jsonString(obj, "output");
+        lua.lua_pushinteger(L, code_i);
+        lua.lua_pushlstring(L, output.ptr, output.len);
+        return 2;
+    }
+    const err = if (parsed.value == .object) jsonString(parsed.value.object, "error") else "";
+    lua.lua_pushnil(L);
+    if (err.len > 0) lua.lua_pushlstring(L, err.ptr, err.len) else lua.lua_pushstring(L, "exec helper failed");
+    return 2;
+}
+
 /// 在 LuaJIT 实例注册插件系统与懒加载器（同时供注入模式与 Host Sandbox 使用）
 pub fn register(L: ?*lua.lua_State) void {
     const top = lua.lua_gettop(L);
@@ -872,6 +1677,14 @@ pub fn register(L: ?*lua.lua_State) void {
         lua.lua_setfield(L, splyra_tbl, "runtimeMode");
         lua.lua_pushcfunction(L, l_splyra_run_plugin_resets);
         lua.lua_setfield(L, splyra_tbl, "_runPluginResets");
+        lua.lua_pushcfunction(L, l_splyra_start_helper);
+        lua.lua_setfield(L, splyra_tbl, "startHelper");
+        lua.lua_pushcfunction(L, l_splyra_stop_helper);
+        lua.lua_setfield(L, splyra_tbl, "stopHelper");
+        lua.lua_pushcfunction(L, l_splyra_helpers);
+        lua.lua_setfield(L, splyra_tbl, "helpers");
+        lua.lua_pushcfunction(L, l_splyra_exec_helper);
+        lua.lua_setfield(L, splyra_tbl, "execHelper");
     }
     lua.lua_pop(L, 1);
 
@@ -894,6 +1707,8 @@ pub fn register(L: ?*lua.lua_State) void {
 
     if (pdir_len > 0) scanDirForPlugins(L, preload_idx, pdir_copy[0..pdir_len]);
     if (ndir_len > 0) scanDirForPlugins(L, preload_idx, ndir_copy[0..ndir_len]);
+
+    refreshLuaPreloads(L);
 }
 
 // ==================== Kotlin 插件管理页 JSON 工具 ====================
@@ -972,9 +1787,6 @@ fn scanDirNamesOnly(dir_path: []const u8) void {
 
 pub fn listPluginsJson(a: std.mem.Allocator) []u8 {
     g_state_lock.lock();
-    for (BUILTIN_PLUGIN_NAMES) |name| {
-        _ = findOrAllocRecordLocked(name);
-    }
     var pdir_copy: [512]u8 = undefined;
     var ndir_copy: [512]u8 = undefined;
     const pdir_len = copyToBuf(&pdir_copy, g_plugin_dir_buf[0..g_plugin_dir_len]);
@@ -1005,6 +1817,7 @@ pub fn listPluginsJson(a: std.mem.Allocator) []u8 {
                 }
             }
         }
+        if (!rec.loaded and !rec.from_manifest and rec.path_len == 0) continue;
         if (!first) out.append(a, ',') catch {};
         first = false;
 
@@ -1031,12 +1844,20 @@ pub fn listPluginsJson(a: std.mem.Allocator) []u8 {
         const abi_s = std.fmt.bufPrint(&num_buf, "{d}", .{rec.abi_version}) catch "1";
         out.appendSlice(a, ",\"abiVersion\":") catch {};
         out.appendSlice(a, abi_s) catch {};
+        out.appendSlice(a, ",\"enabled\":") catch {};
+        out.appendSlice(a, if (rec.enabled) "true" else "false") catch {};
+        out.appendSlice(a, ",\"kind\":") catch {};
+        writeJsonString(&out, a, rec.kind.asString()) catch {};
+        out.appendSlice(a, ",\"hasManifest\":") catch {};
+        out.appendSlice(a, if (rec.from_manifest) "true" else "false") catch {};
+        out.appendSlice(a, ",\"installDir\":") catch {};
+        writeJsonString(&out, a, rec.installDir()) catch {};
         out.appendSlice(a, ",\"loaded\":") catch {};
         out.appendSlice(a, if (rec.loaded) "true" else "false") catch {};
         out.appendSlice(a, ",\"available\":") catch {};
         out.appendSlice(a, if (rec.available) "true" else "false") catch {};
         out.appendSlice(a, ",\"installed\":") catch {};
-        out.appendSlice(a, if (rec.loaded or path_s.len > 0) "true" else "false") catch {};
+        out.appendSlice(a, if (rec.loaded or path_s.len > 0 or rec.lua_entry_len > 0) "true" else "false") catch {};
         out.appendSlice(a, ",\"source\":") catch {};
         writeJsonString(&out, a, source_s) catch {};
         out.appendSlice(a, ",\"path\":") catch {};
@@ -1133,6 +1954,16 @@ pub fn probePluginSoJson(a: std.mem.Allocator, so_path: []const u8) []u8 {
     const abi_s = std.fmt.bufPrint(&num_buf, "{d}", .{abi_ver}) catch "1";
     out.appendSlice(a, ",\"abiVersion\":") catch {};
     out.appendSlice(a, abi_s) catch {};
+    const manifest_sym = dlsymZ(handle, "splyra_plugin_manifest_json");
+    if (manifest_sym) |msym| {
+        if (@as(PluginManifestJsonFn, @ptrCast(@alignCast(msym)))()) |mj_ptr| {
+            const mj_slice = std.mem.span(mj_ptr);
+            if (mj_slice.len > 0 and mj_slice.len <= 16384) {
+                out.appendSlice(a, ",\"manifestJson\":") catch {};
+                writeJsonString(&out, a, mj_slice) catch {};
+            }
+        }
+    }
     out.append(a, '}') catch {};
     return out.toOwnedSlice(a) catch &.{};
 }
@@ -1167,10 +1998,12 @@ test "plugin_loader HostApi size, graceful fallback, and reset callbacks" {
         \\local Emu = require("Emu")
         \\assert(Splyra.runtimeMode() == "sandbox")
         \\assert(Emu.isAvailable() == false)
+        \\assert(require("Ebpf").isAvailable() == false)
+        \\assert(require("Trace").isAvailable() == false)
         \\local r, err = Emu.new("arm64")
         \\assert(r == nil and type(err) == "string" and err:find("unavailable") ~= nil)
         \\local list = Splyra.plugins()
-        \\assert(type(list) == "table" and #list >= 3)
+        \\assert(type(list) == "table")
         \\Splyra.reset()
         \\assert(require("Emu").isAvailable() == false)
     ;
@@ -1183,4 +2016,107 @@ test "plugin_loader HostApi size, graceful fallback, and reset callbacks" {
         return error.LuaTestFailed;
     }
     try std.testing.expectEqual(@as(u32, 1), g_test_reset_counter);
+}
+
+test "plugin_loader manifest sync supports pure-lua, disable toggle, and mode gating" {
+    const builtins = @import("../lua_api/builtins.zig");
+    const tmp_path = "/tmp/splyra_demo_lua_plugin_test.lua";
+    const tmp_z: [*:0]const u8 = "/tmp/splyra_demo_lua_plugin_test.lua";
+    const lua_src =
+        \\local ctx = ...
+        \\return {
+        \\  isAvailable = function() return true end,
+        \\  pluginId = ctx.pluginId,
+        \\  module = ctx.module,
+        \\  assetsDir = ctx.assetsDir,
+        \\  configPath = ctx.configPath,
+        \\  add = function(a, b) return a + b end,
+        \\}
+    ;
+
+    const create_rc = std.os.linux.openat(
+        std.os.linux.AT.FDCWD,
+        tmp_z,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+        0o644,
+    );
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(create_rc));
+    const fd: i32 = @intCast(create_rc);
+    _ = std.os.linux.write(fd, lua_src.ptr, lua_src.len);
+    _ = std.os.linux.close(fd);
+    defer _ = std.os.linux.unlink(tmp_z);
+
+    const L = lua.luaL_newstate() orelse return error.LuaInitFailed;
+    defer lua.lua_close(L);
+    lua.luaL_openlibs(L);
+    builtins.register(L);
+    setRuntimeMode(RUNTIME_SANDBOX);
+    register(L);
+
+    // 1. Sync enabled pure-lua plugin
+    const sync_on = "[{\"module\":\"DemoLua\",\"pluginId\":\"dev.test.demolua\",\"version\":\"1.0.0\",\"kind\":\"lua\",\"enabled\":true,\"modes\":[\"sandbox\"],\"luaEntry\":\"" ++ tmp_path ++ "\",\"installDir\":\"/tmp\",\"assetsDir\":\"/tmp/assets\",\"configPath\":\"/tmp/cfg.json\"}]";
+    syncManifestsJson(sync_on);
+    refreshLuaPreloads(L);
+
+    const check_on =
+        \\local Demo = require("DemoLua")
+        \\assert(Demo.isAvailable() == true)
+        \\assert(Demo.pluginId == "dev.test.demolua")
+        \\assert(Demo.module == "DemoLua")
+        \\assert(Demo.assetsDir == "/tmp/assets")
+        \\assert(Demo.configPath == "/tmp/cfg.json")
+        \\assert(Demo.add(19, 23) == 42)
+        \\local list = Splyra.plugins()
+        \\assert(type(list) == "table" and #list >= 1)
+    ;
+    try std.testing.expectEqual(lua.LUA_OK, lua.luaL_loadbuffer(L, check_on.ptr, check_on.len, "=on"));
+    try std.testing.expectEqual(lua.LUA_OK, lua.lua_pcall(L, 0, 0, 0));
+
+    // 2. Disable plugin -> evicted from package.loaded and returns unavailable stub
+    const sync_off = "[{\"module\":\"DemoLua\",\"pluginId\":\"dev.test.demolua\",\"version\":\"1.0.0\",\"kind\":\"lua\",\"enabled\":false,\"modes\":[\"sandbox\"],\"luaEntry\":\"" ++ tmp_path ++ "\"}]";
+    syncManifestsJson(sync_off);
+    refreshLuaPreloads(L);
+
+    const check_off =
+        \\local Demo = require("DemoLua")
+        \\local ok, err = Demo.isAvailable()
+        \\assert(ok == false and type(err) == "string" and err:find("disabled") ~= nil)
+    ;
+    try std.testing.expectEqual(lua.LUA_OK, lua.luaL_loadbuffer(L, check_off.ptr, check_off.len, "=off"));
+    try std.testing.expectEqual(lua.LUA_OK, lua.lua_pcall(L, 0, 0, 0));
+
+    // 3. Enable but restrict modes to inject only -> unavailable in sandbox
+    const sync_mode = "[{\"module\":\"DemoLua\",\"pluginId\":\"dev.test.demolua\",\"version\":\"1.0.0\",\"kind\":\"lua\",\"enabled\":true,\"modes\":[\"inject\"],\"luaEntry\":\"" ++ tmp_path ++ "\"}]";
+    syncManifestsJson(sync_mode);
+    refreshLuaPreloads(L);
+
+    const check_mode =
+        \\local Demo = require("DemoLua")
+        \\local ok, err = Demo.isAvailable()
+        \\assert(ok == false and type(err) == "string" and err:find("mode") ~= nil)
+    ;
+    try std.testing.expectEqual(lua.LUA_OK, lua.luaL_loadbuffer(L, check_mode.ptr, check_mode.len, "=mode"));
+    try std.testing.expectEqual(lua.LUA_OK, lua.lua_pcall(L, 0, 0, 0));
+
+    // Clean up test manifest entry
+    syncManifestsJson("[]");
+    refreshLuaPreloads(L);
+
+    // 4. Helper bridge gracefully degrades when no host JNI bridge is attached
+    const check_helpers =
+        \\assert(type(Splyra.startHelper) == "function")
+        \\assert(type(Splyra.stopHelper) == "function")
+        \\assert(type(Splyra.helpers) == "function")
+        \\assert(type(Splyra.execHelper) == "function")
+        \\local h, herr = Splyra.startHelper("dev.test.demolua", "daemon")
+        \\assert(h == nil and type(herr) == "string" and herr:find("Host Sandbox") ~= nil)
+        \\local ok, serr = Splyra.stopHelper("dev.test.demolua", "daemon")
+        \\assert(ok == false and type(serr) == "string")
+        \\local list = Splyra.helpers()
+        \\assert(type(list) == "table" and #list == 0)
+        \\local ec, eerr = Splyra.execHelper("dev.test.demolua", "tool")
+        \\assert(ec == nil and type(eerr) == "string")
+    ;
+    try std.testing.expectEqual(lua.LUA_OK, lua.luaL_loadbuffer(L, check_helpers.ptr, check_helpers.len, "=helpers"));
+    try std.testing.expectEqual(lua.LUA_OK, lua.lua_pcall(L, 0, 0, 0));
 }

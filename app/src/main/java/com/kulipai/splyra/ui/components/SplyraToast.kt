@@ -69,6 +69,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import com.kulipai.splyra.R
 import com.kulipai.splyra.ui.components.motion.SplyraBlurCrossfade
 import com.kulipai.splyra.ui.components.motion.SplyraBlurText
@@ -258,6 +259,7 @@ fun SplyraToastHost(
 
     Box(
         modifier
+            .zIndex(100f)
             .fillMaxSize()
             .statusBarsPadding()
             .padding(top = 6.dp),

@@ -1,0 +1,384 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://splyra.dev/schemas/plugin-v1.schema.json",
+  "title": "Splyra Plugin Manifest v1",
+  "description": "Declarative manifest (plugin.json) for ZIP-based Splyra plugins. Unknown fields MUST be ignored by older hosts for forward compatibility.",
+  "type": "object",
+  "required": ["schema", "id", "name", "version"],
+  "additionalProperties": true,
+  "properties": {
+    "schema": {
+      "type": "integer",
+      "const": 1,
+      "description": "Manifest schema major version. Current version is 1."
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]*(\\.[a-z0-9][a-z0-9_-]*)+$",
+      "maxLength": 128,
+      "description": "Globally unique reverse-DNS plugin identifier (lowercase)."
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80,
+      "description": "Human-readable display name."
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?$",
+      "description": "SemVer plugin version string."
+    },
+    "summary": {
+      "type": "string",
+      "maxLength": 140,
+      "description": "Short one-line summary shown on plugin cards."
+    },
+    "description": {
+      "type": "string",
+      "maxLength": 2000,
+      "description": "Detailed plugin description."
+    },
+    "author": {
+      "oneOf": [
+        { "type": "string", "minLength": 1, "maxLength": 120 },
+        {
+          "type": "object",
+          "required": ["name"],
+          "additionalProperties": true,
+          "properties": {
+            "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+            "url": { "type": "string", "format": "uri" },
+            "email": { "type": "string", "maxLength": 120 }
+          }
+        }
+      ]
+    },
+    "license": {
+      "type": "string",
+      "maxLength": 80,
+      "description": "SPDX license expression (e.g. MIT, Apache-2.0, GPL-2.0-only)."
+    },
+    "homepage": {
+      "type": "string",
+      "format": "uri"
+    },
+    "repository": {
+      "type": "string",
+      "maxLength": 200,
+      "description": "Source repository identifier (e.g. splyra-dev/splyra-emu) or URL."
+    },
+    "icon": {
+      "type": "string",
+      "description": "Relative ZIP path to optional PNG/SVG/WebP icon under assets/."
+    },
+    "tags": {
+      "type": "array",
+      "items": { "type": "string", "maxLength": 32 },
+      "uniqueItems": true
+    },
+    "minSplyraVersion": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$"
+    },
+    "maxSplyraVersion": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$"
+    },
+    "abiVersion": {
+      "type": "integer",
+      "minimum": 1,
+      "default": 1,
+      "description": "Required Splyra Native Plugin C ABI major version."
+    },
+    "abis": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": ["arm64-v8a", "armeabi-v7a", "x86_64", "x86", "any"]
+      },
+      "uniqueItems": true
+    },
+    "runtime": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "modes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["sandbox", "inject", "standalone", "cli"]
+          },
+          "uniqueItems": true
+        },
+        "minAndroidApi": {
+          "type": "integer",
+          "minimum": 21
+        },
+        "minKernelVersion": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "requiresRoot": { "type": "boolean", "default": false },
+        "requiresShizuku": { "type": "boolean", "default": false },
+        "requiresKpm": { "type": "boolean", "default": false },
+        "requiresBtf": { "type": "boolean", "default": false },
+        "kernelConfigs": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "permissions": {
+      "type": "array",
+      "items": { "type": "string" },
+      "uniqueItems": true,
+      "description": "Requested host permissions (e.g. native.dlopen, root.exec, shizuku.exec, inject.target)."
+    },
+    "capabilities": {
+      "type": "array",
+      "items": { "type": "string" },
+      "uniqueItems": true,
+      "description": "Dot-separated capability identifiers advertised by the plugin."
+    },
+    "exports": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "modules": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "kind"],
+            "additionalProperties": true,
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,62}$",
+                "description": "Lua module name passed to require(name)."
+              },
+              "kind": {
+                "type": "string",
+                "enum": ["native", "lua", "hybrid"]
+              },
+              "library": {
+                "type": "string",
+                "description": "Relative filename under libs/<abi>/ (required for native/hybrid)."
+              },
+              "entry": {
+                "type": "string",
+                "description": "Relative ZIP path to Lua entry script (required for lua; optional wrapper for hybrid)."
+              },
+              "luaWrapper": {
+                "type": "string",
+                "description": "Optional Lua wrapper loaded after native splyra_plugin_init."
+              },
+              "modes": {
+                "type": "array",
+                "items": { "type": "string", "enum": ["sandbox", "inject", "standalone"] }
+              },
+              "preload": {
+                "type": "boolean",
+                "default": true,
+                "description": "If true, register lazily via package.preload[name]."
+              }
+            }
+          }
+        },
+        "helpers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "binary"],
+            "additionalProperties": true,
+            "properties": {
+              "id": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,62}$" },
+              "binary": { "type": "string", "description": "Filename under bin/<abi>/." },
+              "privilege": {
+                "type": "string",
+                "enum": ["none", "root", "shizuku"],
+                "default": "none"
+              },
+              "transport": {
+                "type": "string",
+                "enum": ["unix_socket", "stdio", "binder_fd"],
+                "default": "unix_socket"
+              },
+              "lifecycle": {
+                "type": "string",
+                "enum": ["on_demand", "session", "daemon"],
+                "default": "on_demand"
+              },
+              "args": {
+                "type": "array",
+                "items": { "type": "string" }
+              }
+            }
+          }
+        },
+        "stubs": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "assetsDir": {
+          "type": "string"
+        },
+        "uiPage": {
+          "type": "string"
+        }
+      }
+    },
+    "contributes": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "uiPages": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "title", "entry"],
+            "additionalProperties": true,
+            "properties": {
+              "id": { "type": "string" },
+              "title": { "type": "string" },
+              "entry": { "type": "string" },
+              "placement": {
+                "type": "string",
+                "enum": ["plugin_detail", "home_tool", "settings_section", "editor_panel"]
+              }
+            }
+          }
+        },
+        "uiSlots": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["slot", "id", "label", "action"],
+            "additionalProperties": true,
+            "properties": {
+              "slot": { "type": "string" },
+              "id": { "type": "string" },
+              "label": { "type": "string" },
+              "action": { "type": "string" },
+              "when": { "type": "string" }
+            }
+          }
+        },
+        "injectHooks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "entry"],
+            "additionalProperties": true,
+            "properties": {
+              "id": { "type": "string" },
+              "entry": { "type": "string" },
+              "stage": {
+                "type": "string",
+                "enum": ["onNativeInit", "onPackageLoaded", "onPackageReady", "onApplicationCreate"]
+              },
+              "autoEnable": { "type": "boolean", "default": false },
+              "deliverLibs": { "type": "boolean", "default": false },
+              "scope": {
+                "type": "array",
+                "items": { "type": "string" }
+              }
+            }
+          }
+        },
+        "terminalCommands": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "entry"],
+            "additionalProperties": true,
+            "properties": {
+              "name": { "type": "string" },
+              "description": { "type": "string" },
+              "entry": { "type": "string" }
+            }
+          }
+        },
+        "logHandlers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "kind", "entry"],
+            "additionalProperties": true,
+            "properties": {
+              "id": { "type": "string" },
+              "kind": {
+                "type": "string",
+                "enum": ["sink", "formatter", "filter", "viewer", "exporter"]
+              },
+              "entry": { "type": "string" },
+              "formats": {
+                "type": "array",
+                "items": { "type": "string" }
+              }
+            }
+          }
+        },
+        "cliCommands": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "entry"],
+            "additionalProperties": true,
+            "properties": {
+              "name": { "type": "string" },
+              "description": { "type": "string" },
+              "entry": { "type": "string" }
+            }
+          }
+        },
+        "projectTemplates": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "title", "path"],
+            "additionalProperties": true,
+            "properties": {
+              "id": { "type": "string" },
+              "title": { "type": "string" },
+              "summary": { "type": "string" },
+              "mode": { "type": "string", "enum": ["sandbox", "inject"] },
+              "path": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "dependencies": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id"],
+        "additionalProperties": true,
+        "properties": {
+          "id": { "type": "string" },
+          "version": { "type": "string" },
+          "optional": { "type": "boolean", "default": false }
+        }
+      }
+    },
+    "configSchema": {
+      "type": "object",
+      "description": "Optional JSON Schema describing user-configurable settings stored by Splyra per plugin.",
+      "additionalProperties": true
+    },
+    "update": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "provider": {
+          "type": "string",
+          "enum": ["github_release", "url_json", "none"]
+        },
+        "repo": { "type": "string" },
+        "assetPattern": { "type": "string" },
+        "manifestUrl": { "type": "string", "format": "uri" }
+      }
+    }
+  }
+}

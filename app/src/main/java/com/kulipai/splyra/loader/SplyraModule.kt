@@ -79,6 +79,8 @@ class SplyraModule : XposedModule() {
 
     private external fun nativeSetKernelToken(tokenHex: String?): Boolean
 
+    private external fun nativeSyncTargetPlugins(manifestsJson: String): Boolean
+
     private external fun nativeStartEngineBundle(codeFd: Int, resFd: Int, processName: String)
 
     private external fun nativeStartEngineMultiBundle(
@@ -376,6 +378,126 @@ class SplyraModule : XposedModule() {
         }
     }
 
+    private fun resolveTargetPluginsBaseDir(mainPkg: String): File? {
+        val userId = android.os.Process.myUid() / 100000
+        val candidates = if (userId == 0) {
+            listOf(
+                File("/data/data/$mainPkg/code_cache/splyra_plugins"),
+                File("/data/data/$mainPkg/cache/splyra_plugins"),
+                File("/data/user/0/$mainPkg/code_cache/splyra_plugins"),
+                File("/data/user/0/$mainPkg/cache/splyra_plugins"),
+            )
+        } else {
+            listOf(
+                File("/data/user/$userId/$mainPkg/code_cache/splyra_plugins"),
+                File("/data/user/$userId/$mainPkg/cache/splyra_plugins"),
+            )
+        }
+        for (dir in candidates) {
+            val ok = runCatching {
+                dir.mkdirs() || dir.isDirectory
+            }.getOrDefault(false)
+            if (ok && dir.canWrite()) return dir
+        }
+        return null
+    }
+
+    private fun readDeliveredPluginsZipBytes(mainPkg: String, mediaDir: String): ByteArray? {
+        if (!remoteUnsupported) {
+            val bytes = runCatching {
+                val pfd = openRemoteFile("splyra_plugins_$mainPkg.sly") ?: return@runCatching null
+                pfd.use {
+                    if (it.statSize <= 0L) return@use null
+                    java.io.FileInputStream(it.fileDescriptor).readBytes()
+                }
+            }.getOrNull()
+            if (bytes != null && bytes.isNotEmpty()) return bytes
+        }
+        val mediaFile = File("$mediaDir/plugins.sly")
+        if (mediaFile.isFile && mediaFile.canRead() && mediaFile.length() > 0L) {
+            return runCatching { mediaFile.readBytes() }.getOrNull()
+        }
+        return null
+    }
+
+    private fun syncDeliveredTargetPlugins(mainPkg: String, mediaDir: String) {
+        try {
+            val zipBytes = readDeliveredPluginsZipBytes(mainPkg, mediaDir) ?: return
+            val baseDir = resolveTargetPluginsBaseDir(mainPkg) ?: return
+            val baseCanon = baseDir.canonicalPath
+            val stageDir = File(baseDir.parentFile, "splyra_plugins_stage_${android.os.Process.myPid()}").apply {
+                deleteRecursively()
+                mkdirs()
+            }
+            try {
+                java.util.zip.ZipInputStream(java.io.ByteArrayInputStream(zipBytes)).use { zis ->
+                    var entry = zis.nextEntry
+                    while (entry != null) {
+                        val norm = entry.name.replace('\\', '/')
+                        if (!entry.isDirectory && norm.isNotEmpty() && !norm.startsWith("/")) {
+                            val segs = norm.split('/')
+                            if (segs.none { it == ".." || it.isEmpty() }) {
+                                val outFile = File(stageDir, norm)
+                                if (outFile.canonicalPath.startsWith(stageDir.canonicalPath + File.separator)) {
+                                    outFile.parentFile?.mkdirs()
+                                    java.io.FileOutputStream(outFile).use { fos -> zis.copyTo(fos) }
+                                    if (norm.endsWith(".so")) {
+                                        outFile.setReadable(true, false)
+                                        outFile.setExecutable(true, false)
+                                    }
+                                }
+                            }
+                        }
+                        zis.closeEntry()
+                        entry = zis.nextEntry
+                    }
+                }
+                val manifestFile = File(stageDir, "manifests.json")
+                if (!manifestFile.isFile) return
+
+                if (baseDir.exists()) {
+                    baseDir.deleteRecursively()
+                }
+                if (!stageDir.renameTo(baseDir)) {
+                    stageDir.copyRecursively(baseDir, overwrite = true)
+                    stageDir.deleteRecursively()
+                }
+
+                val rawArr = org.json.JSONArray(File(baseDir, "manifests.json").readText(Charsets.UTF_8))
+                val rewritten = org.json.JSONArray()
+                val pathFields = arrayOf("soPath", "luaEntry", "luaWrapper", "installDir", "assetsDir", "configPath")
+                for (i in 0 until rawArr.length()) {
+                    val obj = rawArr.optJSONObject(i) ?: continue
+                    val copy = org.json.JSONObject(obj.toString())
+                    for (field in pathFields) {
+                        val rel = copy.optString(field, "")
+                        if (rel.isNotEmpty() && !rel.startsWith("/")) {
+                            val resolved = File(baseDir, rel)
+                            if (resolved.canonicalPath.startsWith(baseCanon + File.separator)) {
+                                copy.put(field, resolved.absolutePath)
+                                if (field == "soPath" && resolved.isFile) {
+                                    resolved.setReadable(true, false)
+                                    resolved.setExecutable(true, false)
+                                }
+                            } else {
+                                copy.put(field, "")
+                            }
+                        }
+                    }
+                    rewritten.put(copy)
+                }
+                val ok = runCatching { nativeSyncTargetPlugins(rewritten.toString()) }.getOrDefault(false)
+                if (ok) {
+                    Log.i(TAG, "Delivered ${rewritten.length()} target plugin module(s) for $mainPkg")
+                }
+            } finally {
+                if (stageDir.exists()) stageDir.deleteRecursively()
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Failed to sync delivered target plugins for $mainPkg: ${t.message}")
+        }
+    }
+
     override fun onModuleLoaded(param: XposedModuleInterface.ModuleLoadedParam) {
         super.onModuleLoaded(param)
         JavaBridge.cachedProcessName = param.processName
@@ -403,6 +525,8 @@ class SplyraModule : XposedModule() {
                     Log.i(TAG, "Kernel bridge session token injected for $mainPkg")
                 }
             }
+
+            syncDeliveredTargetPlugins(mainPkg, mediaDir)
 
             // 0.25 读取全局与按包部署索引配置，支持同一目标多项目隔离运行与日志控制
             val hasGlobalConfig = applyGlobalMaxLogFiles()

@@ -15,13 +15,16 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PagerDefaults
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -31,18 +34,30 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
+import androidx.core.view.WindowCompat
 import com.kulipai.splyra.R
 import com.kulipai.splyra.app.App
 import com.kulipai.splyra.project.DeploymentRepository
 import com.kulipai.splyra.storage.MediaSafStorage
 import com.kulipai.splyra.ui.components.GlassMenuState
+import com.kulipai.splyra.ui.components.LocalSplyraSheetHost
 import com.kulipai.splyra.ui.components.LocalSplyraToast
 import com.kulipai.splyra.ui.components.MiuixOverlaySlideContainer
 import com.kulipai.splyra.ui.components.SplyraLiquidBottomBar
+import com.kulipai.splyra.ui.components.SplyraSheetOverlayHost
 import com.kulipai.splyra.ui.components.SplyraToastHost
+import com.kulipai.splyra.ui.components.rememberSplyraSheetHostState
 import com.kulipai.splyra.ui.components.rememberSplyraToastState
 import com.kulipai.splyra.ui.components.liquid.LiquidIconButton
 import com.kulipai.splyra.ui.editor.SoraTextMateManager
@@ -160,9 +175,33 @@ fun SplyraAppShell(
     }
 
     val bottomBarBackdrop = rememberKyantLayerBackdrop()
+    val sheetHostState = rememberSplyraSheetHostState()
+    val shaderSupported = isRuntimeShaderSupported()
+    val sheetBackdrop = if (shaderSupported) rememberKyantLayerBackdrop() else null
+    val density = LocalDensity.current
+    val hostView = LocalView.current
     val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val statusTopPx = WindowInsets.statusBars.getTop(density).toFloat()
     val bottomBarClearance = navBarBottom + 96.dp
     val surfaceColor = MiuixTheme.colorScheme.surface
+    val forceLightStatusIcons by remember(sheetHostState) {
+        derivedStateOf { sheetHostState.backdropLargeness > 0.002f }
+    }
+
+    // Mochi sheet behavior: when background shrinks away exposing black behind status bar, switch icons to light
+    DisposableEffect(hostView, forceLightStatusIcons) {
+        val window = (hostView.context as? Activity)?.window
+        if (window != null && forceLightStatusIcons) {
+            val ctl = WindowCompat.getInsetsController(window, hostView)
+            val prevLight = ctl.isAppearanceLightStatusBars
+            ctl.isAppearanceLightStatusBars = false
+            onDispose {
+                ctl.isAppearanceLightStatusBars = prevLight
+            }
+        } else {
+            onDispose {}
+        }
+    }
 
     val activeOverlay: SplyraOverlayRoute? = when {
         editingProjectId != null -> SplyraOverlayRoute.Editor(editingProjectId!!)
@@ -173,12 +212,55 @@ fun SplyraAppShell(
         else -> null
     }
 
-    CompositionLocalProvider(LocalSplyraToast provides toastState) {
+    CompositionLocalProvider(
+        LocalSplyraToast provides toastState,
+        LocalSplyraSheetHost provides sheetHostState,
+    ) {
         Box(modifier = Modifier.fillMaxSize()) {
-            MiuixOverlaySlideContainer(
-                activeOverlay = activeOverlay,
-                modifier = Modifier.background(surfaceColor),
-                backgroundContent = {
+            // Recorded layer for global liquid-glass bottom sheets + Mochi shrink/displacement effect
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .let { base ->
+                        if (sheetBackdrop != null) base.kyantLayerBackdrop(sheetBackdrop) else base
+                    }
+                    .drawBehind {
+                        if (sheetHostState.backdropLargeness > 0.002f) {
+                            drawRect(Color.Black)
+                        }
+                    },
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            val l = sheetHostState.backdropLargeness.coerceIn(0f, 1f)
+                            if (l <= 0.002f) {
+                                compositingStrategy = CompositingStrategy.Auto
+                                scaleX = 1f
+                                scaleY = 1f
+                                transformOrigin = TransformOrigin(0.5f, 0f)
+                                translationY = 0f
+                                shape = RectangleShape
+                                clip = false
+                            } else {
+                                compositingStrategy = CompositingStrategy.Offscreen
+                                val scale = 1f - 0.07f * l
+                                scaleX = scale
+                                scaleY = scale
+                                transformOrigin = TransformOrigin(0.5f, 0f)
+                                val topGap = if (sheetHostState.statusTopPx > 0f) sheetHostState.statusTopPx else statusTopPx
+                                translationY = topGap * l
+                                val radiusPx = (32.dp.toPx() * l) / scale
+                                shape = RoundedCornerShape(radiusPx)
+                                clip = true
+                            }
+                        },
+                ) {
+                    MiuixOverlaySlideContainer(
+                        activeOverlay = activeOverlay,
+                        modifier = Modifier.background(surfaceColor),
+                        backgroundContent = {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
@@ -358,6 +440,13 @@ fun SplyraAppShell(
                         )
                     }
                 },
+                    )
+                }
+            }
+
+            SplyraSheetOverlayHost(
+                state = sheetHostState,
+                backdrop = sheetBackdrop,
             )
 
             SplyraToastHost(state = toastState)

@@ -2,6 +2,8 @@
 
 本目录把 Splyra 下一阶段的重型能力与多仓库拆解任务，整理成**可直接复制给 0 上下文 Agent 使用的独立任务包**。每个任务包均已对齐仓库根 [AGENTS.md](../../AGENTS.md) 中的架构不变量与交接标准。
 
+> **插件协议规范**：所有独立插件仓（`splyra-emu`、`splyra-ebpf`、`splyra-trace` 及社区第三方插件）打包与 `plugin.json` 清单定义统一遵循 [`doc/plugins/protocol-v1.md`](../plugins/protocol-v1.md) 与 [`doc/plugins/plugin.schema.json`](../plugins/plugin.schema.json)。
+
 ---
 
 ## 1. 仓库拓扑与并行派发策略

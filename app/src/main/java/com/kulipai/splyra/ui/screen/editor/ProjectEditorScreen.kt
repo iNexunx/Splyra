@@ -15,13 +15,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -55,7 +50,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -70,17 +64,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.focusProperties
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.SpanStyle
@@ -89,8 +79,6 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
@@ -106,8 +94,6 @@ import com.kulipai.splyra.project.ProjectMode
 import com.kulipai.splyra.project.ProjectRepository
 import com.kulipai.splyra.project.SplyraProject
 import com.kulipai.splyra.runtime.HostSandboxRunner
-import com.kulipai.splyra.runtime.SandboxConsoleState
-import com.kulipai.splyra.runtime.SandboxLogLine
 import com.kulipai.splyra.runtime.TargetAppLauncher
 import com.kulipai.splyra.ui.components.FileTypeIcon
 import com.kulipai.splyra.ui.screen.projects.StandaloneBuildDialog
@@ -300,21 +286,11 @@ fun ProjectEditorScreen(
     val symbolBarConfig by SymbolBarRepository.state.collectAsState()
     var importTargetDir by remember { mutableStateOf<File>(File(activeProject.dir, "assets")) }
     val sandboxState by HostSandboxRunner.state.collectAsState()
-    var showSandboxConsole by remember(projectId) { mutableStateOf(activeProject.mode == ProjectMode.SANDBOX) }
-    var sandboxEvalValue by remember(projectId) { mutableStateOf(TextFieldValue("")) }
-    var sandboxInputFocused by remember(projectId) { mutableStateOf(false) }
-    var sandboxConsoleHeightDp by rememberSaveable(projectId) { mutableFloatStateOf(220f) }
-    var sandboxConsoleExpanded by rememberSaveable(projectId) { mutableStateOf(false) }
-    var workspaceHeightDp by remember { mutableFloatStateOf(520f) }
+    var showSandboxTerminal by rememberSaveable(projectId) { mutableStateOf(false) }
     val sandboxHistory = remember(projectId) { mutableStateListOf<String>() }
-    var sandboxHistoryIndex by remember(projectId) { mutableIntStateOf(-1) }
-    val density = LocalDensity.current
 
-    LaunchedEffect(showSandboxConsole) {
-        if (!showSandboxConsole) {
-            sandboxInputFocused = false
-            return@LaunchedEffect
-        }
+    LaunchedEffect(showSandboxTerminal) {
+        if (!showSandboxTerminal) return@LaunchedEffect
         while (true) {
             HostSandboxRunner.pollLogs()
             kotlinx.coroutines.delay(500L)
@@ -408,17 +384,18 @@ fun ProjectEditorScreen(
         return saved
     }
 
-    fun runInHostSandbox(targetProject: SplyraProject) {
+    fun resolveCurrentLuaEntry(targetProject: SplyraProject): String? {
+        val rel = openTabs.getOrNull(activeTabIndex)?.relativePath ?: return null
+        val lower = rel.lowercase()
+        return if (lower.endsWith(".lua") || lower.endsWith(".luac")) rel else null
+    }
+
+    fun runInHostSandbox(targetProject: SplyraProject, entryOverride: String? = null) {
         saveAllDirtyTabs(showFeedback = false)
-        showSandboxConsole = true
+        focusManager.clearFocus(force = true)
+        showSandboxTerminal = true
         scope.launch {
-            val ok = HostSandboxRunner.runProject(context, targetProject)
-            if (ok) {
-                toast.success(context.getString(R.string.editor_sandbox_run_ok))
-            } else {
-                val err = HostSandboxRunner.state.value.lastError.ifBlank { "unknown error" }
-                toast.error(context.getString(R.string.editor_sandbox_run_fail, err))
-            }
+            HostSandboxRunner.runProject(context, targetProject, entryOverride = entryOverride)
         }
     }
 
@@ -447,7 +424,7 @@ fun ProjectEditorScreen(
         }
     }
 
-    BackHandler(enabled = !showSymbolBarCustomizer) {
+    BackHandler(enabled = !showSymbolBarCustomizer && !showSandboxTerminal) {
         when {
             menuState.visible -> menuState.dismiss()
             drawerState.isOpen -> scope.launch { drawerState.close() }
@@ -782,11 +759,20 @@ fun ProjectEditorScreen(
                             }
                         },
                         onSave = { saveAllDirtyTabs(showFeedback = true) },
+                        isSandbox = activeProject.mode == ProjectMode.SANDBOX,
+                        sandboxRunning = sandboxState.running,
+                        sandboxHasError = sandboxState.lastError.isNotBlank() || sandboxState.lastRunOk == false,
+                        sandboxHasOutput = sandboxState.lines.isNotEmpty(),
+                        onOpenTerminal = {
+                            focusManager.clearFocus(force = true)
+                            showSandboxTerminal = true
+                        },
                         onPushRun = {
                             saveAllDirtyTabs(showFeedback = false)
                             val targetProject = ProjectRepository.findProject(context, projectId) ?: activeProject
                             if (targetProject.mode == ProjectMode.SANDBOX) {
-                                runInHostSandbox(targetProject)
+                                val targetEntry = resolveCurrentLuaEntry(targetProject) ?: targetProject.entry
+                                runInHostSandbox(targetProject, entryOverride = targetEntry)
                             } else {
                                 scope.launch {
                                     val pushRes = withContext(Dispatchers.IO) {
@@ -800,6 +786,48 @@ fun ProjectEditorScreen(
                                     }
                                 }
                             }
+                        },
+                        onLongPressRun = if (activeProject.mode == ProjectMode.SANDBOX) {
+                            { runBounds ->
+                                val targetProject = ProjectRepository.findProject(context, projectId) ?: activeProject
+                                val currentLua = resolveCurrentLuaEntry(targetProject)
+                                val items = buildList {
+                                    if (currentLua != null) {
+                                        add(
+                                            GlassMenuItem(
+                                                id = "run_current",
+                                                label = context.getString(
+                                                    R.string.editor_sandbox_run_current,
+                                                    currentLua.substringAfterLast('/'),
+                                                ),
+                                                icon = MiuixIcons.Play,
+                                                onClick = { runInHostSandbox(targetProject, entryOverride = currentLua) },
+                                            ),
+                                        )
+                                    }
+                                    add(
+                                        GlassMenuItem(
+                                            id = "run_entry",
+                                            label = context.getString(
+                                                R.string.editor_sandbox_run_entry,
+                                                targetProject.entry,
+                                            ),
+                                            icon = SplyraEditorIcons.Terminal,
+                                            onClick = { runInHostSandbox(targetProject, entryOverride = targetProject.entry) },
+                                        ),
+                                    )
+                                }
+                                menuState.open(
+                                    anchorBounds = runBounds,
+                                    horizontalAlignment = Alignment.End,
+                                    anchorKey = "editor_run_menu",
+                                    anchorIcon = MiuixIcons.Play,
+                                    anchorIconTint = colors.primary,
+                                    items = items,
+                                )
+                            }
+                        } else {
+                            null
                         },
                         onOpenMore = { moreBounds ->
                             menuState.open(
@@ -939,28 +967,7 @@ fun ProjectEditorScreen(
                                             }
                                         },
                                     ),
-                                ) + (if (activeProject.mode == ProjectMode.SANDBOX) {
-                                    listOf(
-                                        GlassMenuItem(
-                                            id = "run_sandbox",
-                                            label = context.getString(R.string.editor_run_sandbox),
-                                            icon = MiuixIcons.Play,
-                                            onClick = {
-                                                val targetProject = ProjectRepository.findProject(context, projectId) ?: activeProject
-                                                runInHostSandbox(targetProject)
-                                            },
-                                        ),
-                                        GlassMenuItem(
-                                            id = "toggle_sandbox_console",
-                                            label = context.getString(R.string.editor_sandbox_console),
-                                            icon = MiuixIcons.Regular.Notes,
-                                            selected = showSandboxConsole,
-                                            onClick = { showSandboxConsole = !showSandboxConsole },
-                                        ),
-                                    )
-                                } else {
-                                    emptyList()
-                                }) + listOf(
+                                ) + listOf(
                                     GlassMenuItem(
                                         id = "save_all",
                                         label = context.getString(R.string.editor_save_all),
@@ -968,15 +975,21 @@ fun ProjectEditorScreen(
                                         showDividerBefore = true,
                                         onClick = { saveAllDirtyTabs(showFeedback = true) },
                                     ),
-                                    GlassMenuItem(
-                                        id = "build_apk",
-                                        label = context.getString(R.string.projects_menu_build_apk),
-                                        icon = MiuixIcons.Download,
-                                        onClick = {
-                                            saveAllDirtyTabs(showFeedback = false)
-                                            showBuildApkDialog = true
-                                        },
-                                    ),
+                                ) + (if (activeProject.mode != ProjectMode.SANDBOX) {
+                                    listOf(
+                                        GlassMenuItem(
+                                            id = "build_apk",
+                                            label = context.getString(R.string.projects_menu_build_apk),
+                                            icon = MiuixIcons.Download,
+                                            onClick = {
+                                                saveAllDirtyTabs(showFeedback = false)
+                                                showBuildApkDialog = true
+                                            },
+                                        ),
+                                    )
+                                } else {
+                                    emptyList()
+                                }) + listOf(
                                     GlassMenuItem(
                                         id = "export_sly",
                                         label = context.getString(R.string.projects_menu_export),
@@ -1116,15 +1129,11 @@ fun ProjectEditorScreen(
                         HorizontalDivider()
                     }
 
-                    // 3. Sora Editor Viewport + Resizable Sandbox Split
+                    // 3. Full-height Sora Editor Viewport
                     Column(
                         modifier = Modifier
                             .weight(1f)
-                            .fillMaxWidth()
-                            .onSizeChanged { size ->
-                                val hDp = with(density) { size.height.toDp().value }
-                                if (hDp > 0f) workspaceHeightDp = hDp
-                            },
+                            .fillMaxWidth(),
                     ) {
                         Box(
                             modifier = Modifier
@@ -1289,103 +1298,6 @@ fun ProjectEditorScreen(
                             )
                         }
                     }
-
-                        if (activeProject.mode == ProjectMode.SANDBOX && showSandboxConsole) {
-                            val minConsoleHeight = 132f
-                            val maxConsoleHeight = (workspaceHeightDp * 0.80f).coerceAtLeast(180f)
-                            val effectiveConsoleHeight = (
-                                if (sandboxConsoleExpanded) workspaceHeightDp * 0.65f else sandboxConsoleHeightDp
-                                ).coerceIn(minConsoleHeight, maxConsoleHeight)
-                            SandboxConsolePanel(
-                                state = sandboxState,
-                                heightDp = effectiveConsoleHeight,
-                                expanded = sandboxConsoleExpanded,
-                                evalValue = sandboxEvalValue,
-                                hasHistory = sandboxHistory.isNotEmpty(),
-                                onEvalValueChange = {
-                                    sandboxEvalValue = it
-                                    sandboxHistoryIndex = -1
-                                },
-                                onInputFocusChanged = { focused ->
-                                    sandboxInputFocused = focused
-                                },
-                                onResizeDeltaDp = { deltaDp ->
-                                    if (sandboxConsoleExpanded) {
-                                        sandboxConsoleHeightDp = (workspaceHeightDp * 0.65f).coerceIn(
-                                            minConsoleHeight,
-                                            maxConsoleHeight,
-                                        )
-                                        sandboxConsoleExpanded = false
-                                    }
-                                    sandboxConsoleHeightDp = (sandboxConsoleHeightDp - deltaDp).coerceIn(
-                                        minConsoleHeight,
-                                        maxConsoleHeight,
-                                    )
-                                },
-                                onToggleExpand = {
-                                    sandboxConsoleExpanded = !sandboxConsoleExpanded
-                                },
-                                onHistoryPrev = {
-                                    if (sandboxHistory.isNotEmpty()) {
-                                        val nextIdx = if (sandboxHistoryIndex < 0) {
-                                            sandboxHistory.lastIndex
-                                        } else {
-                                            (sandboxHistoryIndex - 1).coerceAtLeast(0)
-                                        }
-                                        sandboxHistoryIndex = nextIdx
-                                        val cmd = sandboxHistory[nextIdx]
-                                        sandboxEvalValue = TextFieldValue(cmd, TextRange(cmd.length))
-                                    }
-                                },
-                                onHistoryNext = {
-                                    if (sandboxHistoryIndex >= 0) {
-                                        if (sandboxHistoryIndex < sandboxHistory.lastIndex) {
-                                            val nextIdx = sandboxHistoryIndex + 1
-                                            sandboxHistoryIndex = nextIdx
-                                            val cmd = sandboxHistory[nextIdx]
-                                            sandboxEvalValue = TextFieldValue(cmd, TextRange(cmd.length))
-                                        } else {
-                                            sandboxHistoryIndex = -1
-                                            sandboxEvalValue = TextFieldValue("")
-                                        }
-                                    }
-                                },
-                                onRun = {
-                                    val targetProject = ProjectRepository.findProject(context, projectId) ?: activeProject
-                                    runInHostSandbox(targetProject)
-                                },
-                                onReset = {
-                                    scope.launch {
-                                        HostSandboxRunner.reset(context)
-                                        toast.info(context.getString(R.string.editor_sandbox_reset_ok))
-                                    }
-                                },
-                                onClear = {
-                                    scope.launch { HostSandboxRunner.clearLogs() }
-                                },
-                                onClose = { showSandboxConsole = false },
-                                onSendEval = {
-                                    val expr = sandboxEvalValue.text.trim()
-                                    if (expr.isNotEmpty()) {
-                                        if (sandboxHistory.lastOrNull() != expr) {
-                                            sandboxHistory.add(expr)
-                                            if (sandboxHistory.size > 50) {
-                                                sandboxHistory.removeAt(0)
-                                            }
-                                        }
-                                        sandboxHistoryIndex = -1
-                                        sandboxEvalValue = TextFieldValue("")
-                                        scope.launch {
-                                            val ok = HostSandboxRunner.eval(context, expr)
-                                            if (!ok) {
-                                                val err = HostSandboxRunner.state.value.lastError.ifBlank { "eval failed" }
-                                                toast.error(context.getString(R.string.editor_sandbox_run_fail, err))
-                                            }
-                                        }
-                                    }
-                                },
-                            )
-                        }
                     }
 
                     syntaxIssue?.let { issue ->
@@ -1411,46 +1323,39 @@ fun ProjectEditorScreen(
                     QuickSymbolBar(
                         config = symbolBarConfig,
                         onAction = { action ->
-                            if (showSandboxConsole && sandboxInputFocused) {
-                                SymbolBarActionExecutor.executeOnTextField(sandboxEvalValue, action)?.let { updated ->
-                                    sandboxEvalValue = updated
-                                    sandboxHistoryIndex = -1
-                                }
-                            } else {
-                                val ed = editorRef
-                                val tab = activeTab
-                                if (ed != null && tab != null) {
-                                    SymbolBarActionExecutor.executeOnEditor(
-                                        editor = ed,
-                                        action = action,
-                                        fileName = tab.file.name,
-                                        onFormatCode = {
-                                            val currentText = ed.text.toString()
-                                            CodeFormatter.formatCode(tab.file.name, currentText)
-                                                .onSuccess { formatted ->
-                                                    if (formatted != currentText) {
-                                                        if (ed.text !== tab.content) {
-                                                            tab.content = ed.text
-                                                        }
-                                                        ed.text.replace(0, ed.text.length, formatted)
-                                                        tab.isDirty = true
-                                                        canUndo = ed.canUndo()
-                                                        canRedo = ed.canRedo()
-                                                        toast.success(context.getString(R.string.editor_formatted, tab.file.name))
-                                                    } else {
-                                                        toast.info(context.getString(R.string.editor_format_ok))
+                            val ed = editorRef
+                            val tab = activeTab
+                            if (ed != null && tab != null) {
+                                SymbolBarActionExecutor.executeOnEditor(
+                                    editor = ed,
+                                    action = action,
+                                    fileName = tab.file.name,
+                                    onFormatCode = {
+                                        val currentText = ed.text.toString()
+                                        CodeFormatter.formatCode(tab.file.name, currentText)
+                                            .onSuccess { formatted ->
+                                                if (formatted != currentText) {
+                                                    if (ed.text !== tab.content) {
+                                                        tab.content = ed.text
                                                     }
+                                                    ed.text.replace(0, ed.text.length, formatted)
+                                                    tab.isDirty = true
+                                                    canUndo = ed.canUndo()
+                                                    canRedo = ed.canRedo()
+                                                    toast.success(context.getString(R.string.editor_formatted, tab.file.name))
+                                                } else {
+                                                    toast.info(context.getString(R.string.editor_format_ok))
                                                 }
-                                                .onFailure { err ->
-                                                    toast.error(err.message ?: context.getString(R.string.editor_format_failed))
-                                                }
-                                        },
-                                        onAfterEdit = {
-                                            canUndo = ed.canUndo()
-                                            canRedo = ed.canRedo()
-                                        },
-                                    )
-                                }
+                                            }
+                                            .onFailure { err ->
+                                                toast.error(err.message ?: context.getString(R.string.editor_format_failed))
+                                            }
+                                    },
+                                    onAfterEdit = {
+                                        canUndo = ed.canUndo()
+                                        canRedo = ed.canRedo()
+                                    },
+                                )
                             }
                         },
                         onOpenCustomizer = {
@@ -1480,6 +1385,51 @@ fun ProjectEditorScreen(
                     editorRef?.let { ed -> ed.post { runCatching { ed.requestFocus() } } }
                 },
                 enableBackHandler = showSymbolBarCustomizer,
+            )
+        }
+
+        // Full-screen Termux-style Host Sandbox terminal overlay
+        AnimatedVisibility(
+            visible = activeProject.mode == ProjectMode.SANDBOX && showSandboxTerminal,
+            enter = slideInHorizontally(initialOffsetX = { it }) + fadeIn(),
+            exit = slideOutHorizontally(targetOffsetX = { it }) + fadeOut(),
+        ) {
+            val activeLabel = resolveCurrentLuaEntry(activeProject) ?: activeProject.entry
+            SandboxTerminalScreen(
+                projectName = activeProject.name,
+                state = sandboxState,
+                activeTargetLabel = activeLabel,
+                history = sandboxHistory,
+                onAddHistory = { cmd ->
+                    if (sandboxHistory.lastOrNull() != cmd) {
+                        sandboxHistory.add(cmd)
+                        if (sandboxHistory.size > 50) {
+                            sandboxHistory.removeAt(0)
+                        }
+                    }
+                },
+                onRerun = {
+                    val targetProject = ProjectRepository.findProject(context, projectId) ?: activeProject
+                    val rerunEntry = sandboxState.lastTarget.ifBlank {
+                        resolveCurrentLuaEntry(targetProject) ?: targetProject.entry
+                    }
+                    runInHostSandbox(targetProject, entryOverride = rerunEntry)
+                },
+                onReset = {
+                    scope.launch {
+                        HostSandboxRunner.reset(context)
+                    }
+                },
+                onClear = {
+                    scope.launch { HostSandboxRunner.clearLogs() }
+                },
+                onEval = { expr ->
+                    scope.launch {
+                        HostSandboxRunner.eval(context, expr)
+                    }
+                },
+                onBack = { showSandboxTerminal = false },
+                enableBackHandler = activeProject.mode == ProjectMode.SANDBOX && showSandboxTerminal,
             )
         }
     }
@@ -1608,17 +1558,24 @@ private fun EditorTopToolbar(
     canUndo: Boolean,
     canRedo: Boolean,
     anyDirty: Boolean,
+    isSandbox: Boolean,
+    sandboxRunning: Boolean,
+    sandboxHasError: Boolean,
+    sandboxHasOutput: Boolean,
     moreVisibleAlpha: Float,
     pressSlideMenuState: GlassMenuState,
     onOpenDrawer: () -> Unit,
     onUndo: () -> Unit,
     onRedo: () -> Unit,
     onSave: () -> Unit,
+    onOpenTerminal: () -> Unit,
     onPushRun: () -> Unit,
+    onLongPressRun: ((Rect) -> Unit)?,
     onOpenMore: (Rect) -> Unit,
 ) {
     val colors = MiuixTheme.colorScheme
     var moreBtnBounds by remember { mutableStateOf(Rect.Zero) }
+    var runBtnBounds by remember { mutableStateOf(Rect.Zero) }
 
     Row(
         modifier = Modifier
@@ -1720,12 +1677,47 @@ private fun EditorTopToolbar(
                     tint = if (anyDirty) colors.primary else colors.onSurface,
                 )
             }
+            if (isSandbox) {
+                val dotColor = when {
+                    sandboxRunning -> Color(0xFFFFD86B)
+                    sandboxHasError -> colors.error
+                    sandboxHasOutput -> Color(0xFF3FB950)
+                    else -> Color.Transparent
+                }
+                LiquidIconButton(
+                    onClick = onOpenTerminal,
+                    backdrop = null,
+                    size = 34.dp,
+                    showBorder = false,
+                    surfaceColor = toolbarGroupFill,
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = SplyraEditorIcons.Terminal,
+                            contentDescription = stringResource(R.string.editor_sandbox_terminal),
+                            modifier = Modifier.size(18.dp),
+                            tint = colors.onSurface,
+                        )
+                        if (dotColor != Color.Transparent) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(dotColor),
+                            )
+                        }
+                    }
+                }
+            }
             LiquidIconButton(
                 onClick = onPushRun,
+                onLongClick = onLongPressRun?.let { cb -> { cb(runBtnBounds) } },
                 backdrop = null,
                 size = 34.dp,
                 showBorder = false,
                 surfaceColor = colors.primary.copy(alpha = 0.16f),
+                modifier = Modifier.onGloballyPositioned { runBtnBounds = it.boundsInWindow() },
             ) {
                 Icon(
                     imageVector = MiuixIcons.Play,
@@ -2180,413 +2172,6 @@ private fun NameInputDialog(
             modifier = Modifier.fillMaxWidth(),
         )
     }
-}
-
-@Composable
-private fun SandboxConsolePanel(
-    state: SandboxConsoleState,
-    heightDp: Float,
-    expanded: Boolean,
-    evalValue: TextFieldValue,
-    hasHistory: Boolean,
-    onEvalValueChange: (TextFieldValue) -> Unit,
-    onInputFocusChanged: (Boolean) -> Unit,
-    onResizeDeltaDp: (Float) -> Unit,
-    onToggleExpand: () -> Unit,
-    onHistoryPrev: () -> Unit,
-    onHistoryNext: () -> Unit,
-    onRun: () -> Unit,
-    onReset: () -> Unit,
-    onClear: () -> Unit,
-    onClose: () -> Unit,
-    onSendEval: () -> Unit,
-) {
-    val isDark = LocalSplyraDarkTheme.current
-    val density = LocalDensity.current
-    val listState = rememberLazyListState()
-    val currentOnResizeDeltaDp by rememberUpdatedState(onResizeDeltaDp)
-    val currentOnToggleExpand by rememberUpdatedState(onToggleExpand)
-
-    val termBg = if (isDark) Color(0xFF0D1117) else Color(0xFFF6F8FA)
-    val termChrome = if (isDark) Color(0xFF161B22) else Color(0xFFECEFF4)
-    val termBorder = if (isDark) Color(0xFF262C36) else Color(0xFFD0D7DE)
-    val termFg = if (isDark) Color(0xFFE6EDF3) else Color(0xFF1F2328)
-    val termMuted = if (isDark) Color(0xFF8B949E) else Color(0xFF57606A)
-    val termPrompt = if (isDark) Color(0xFF3FB950) else Color(0xFF1A7F37)
-    val termInfo = if (isDark) Color(0xFF58A6FF) else Color(0xFF0969DA)
-    val termWarn = if (isDark) Color(0xFFD29922) else Color(0xFF9A6700)
-    val termError = if (isDark) Color(0xFFFF7B72) else Color(0xFFCF222E)
-
-    LaunchedEffect(state.lines.size) {
-        if (state.lines.isNotEmpty()) {
-            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
-            val nearBottom = lastVisible < 0 || lastVisible >= (state.lines.lastIndex - 3)
-            if (nearBottom) {
-                listState.animateScrollToItem(state.lines.lastIndex)
-            }
-        }
-    }
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(heightDp.dp)
-            .background(termBg),
-    ) {
-        // 1. Draggable resize handle bar (double-tap toggles expand)
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(20.dp)
-                .background(termChrome)
-                .pointerInput(Unit) {
-                    detectVerticalDragGestures { change, dragAmountPx ->
-                        change.consume()
-                        val deltaDp = with(density) { dragAmountPx.toDp().value }
-                        if (deltaDp != 0f) {
-                            currentOnResizeDeltaDp(deltaDp)
-                        }
-                    }
-                }
-                .pointerInput(Unit) {
-                    detectTapGestures(onDoubleTap = { currentOnToggleExpand() })
-                },
-            contentAlignment = Alignment.Center,
-        ) {
-            Box(
-                modifier = Modifier
-                    .width(38.dp)
-                    .height(3.5.dp)
-                    .clip(CircleShape)
-                    .background(termMuted.copy(alpha = 0.55f)),
-            )
-        }
-
-        // 2. Compact terminal title & icon-only actions (32.dp)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(32.dp)
-                .background(termChrome)
-                .padding(horizontal = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(7.dp)
-                    .clip(CircleShape)
-                    .background(if (state.running) termWarn else termPrompt),
-            )
-            Spacer(modifier = Modifier.width(6.dp))
-            Text(
-                text = if (state.running) {
-                    "sandbox · ${stringResource(R.string.editor_sandbox_running)}"
-                } else if (state.lines.isNotEmpty()) {
-                    "sandbox (${state.lines.size})"
-                } else {
-                    "sandbox"
-                },
-                fontSize = 11.5.sp,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.SemiBold,
-                color = termFg,
-                modifier = Modifier.weight(1f),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            SandboxToolbarIconButton(
-                icon = MiuixIcons.Play,
-                contentDescription = stringResource(R.string.editor_sandbox_run),
-                tint = termPrompt,
-                enabled = !state.running,
-                onClick = onRun,
-            )
-            SandboxToolbarIconButton(
-                icon = MiuixIcons.Refresh,
-                contentDescription = stringResource(R.string.editor_sandbox_reset),
-                tint = termMuted,
-                enabled = !state.running,
-                onClick = onReset,
-            )
-            SandboxToolbarIconButton(
-                icon = MiuixIcons.Delete,
-                contentDescription = stringResource(R.string.editor_sandbox_clear),
-                tint = termMuted,
-                onClick = onClear,
-            )
-            SandboxToolbarIconButton(
-                icon = if (expanded) SplyraEditorIcons.ArrowDown else SplyraEditorIcons.ArrowUp,
-                contentDescription = stringResource(
-                    if (expanded) R.string.editor_sandbox_collapse else R.string.editor_sandbox_expand,
-                ),
-                tint = termMuted,
-                onClick = onToggleExpand,
-            )
-            SandboxToolbarIconButton(
-                icon = MiuixIcons.Basic.Close,
-                contentDescription = stringResource(R.string.editor_sandbox_close),
-                tint = termMuted,
-                onClick = onClose,
-            )
-        }
-
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(1.dp)
-                .background(termBorder),
-        )
-
-        if (state.lastError.isNotBlank()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(termError.copy(alpha = 0.14f))
-                    .padding(horizontal = 10.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .width(2.dp)
-                        .height(14.dp)
-                        .background(termError),
-                )
-                Text(
-                    text = state.lastError,
-                    fontSize = 11.sp,
-                    lineHeight = 14.sp,
-                    fontFamily = FontFamily.Monospace,
-                    color = termError,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-
-        // 3. Monospace selectable terminal stream
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .background(termBg)
-                .padding(horizontal = 10.dp, vertical = 5.dp),
-        ) {
-            if (state.lines.isEmpty()) {
-                Text(
-                    text = stringResource(R.string.editor_sandbox_empty),
-                    fontSize = 11.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                    color = termMuted,
-                    modifier = Modifier.align(Alignment.CenterStart),
-                )
-            } else {
-                SelectionContainer {
-                    LazyColumn(
-                        state = listState,
-                        modifier = Modifier.fillMaxSize(),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        items(state.lines, key = { it.seq }) { line ->
-                            SandboxConsoleLineRow(
-                                line = line,
-                                termFg = termFg,
-                                termMuted = termMuted,
-                                termPrompt = termPrompt,
-                                termInfo = termInfo,
-                                termWarn = termWarn,
-                                termError = termError,
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(1.dp)
-                .background(termBorder),
-        )
-
-        // 4. Compact 36.dp terminal REPL prompt bar
-        val canSend = !state.running && evalValue.text.isNotBlank()
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(36.dp)
-                .background(termChrome)
-                .padding(horizontal = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Text(
-                text = if (state.running) "…" else ">",
-                fontSize = 13.sp,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Bold,
-                color = if (state.running) termWarn else termPrompt,
-            )
-            Box(
-                modifier = Modifier.weight(1f),
-                contentAlignment = Alignment.CenterStart,
-            ) {
-                if (evalValue.text.isEmpty()) {
-                    Text(
-                        text = stringResource(R.string.editor_sandbox_eval_hint),
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = termMuted.copy(alpha = 0.72f),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                BasicTextField(
-                    value = evalValue,
-                    onValueChange = onEvalValueChange,
-                    singleLine = true,
-                    textStyle = TextStyle(
-                        color = termFg,
-                        fontSize = 12.5.sp,
-                        fontFamily = FontFamily.Monospace,
-                    ),
-                    cursorBrush = SolidColor(termPrompt),
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                    keyboardActions = KeyboardActions(
-                        onSend = {
-                            if (canSend) onSendEval()
-                        },
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .onFocusChanged { state -> onInputFocusChanged(state.isFocused) },
-                )
-            }
-            if (hasHistory) {
-                SandboxToolbarIconButton(
-                    icon = SplyraEditorIcons.ArrowUp,
-                    contentDescription = stringResource(R.string.editor_sandbox_history_prev),
-                    tint = termMuted,
-                    onClick = onHistoryPrev,
-                )
-                SandboxToolbarIconButton(
-                    icon = SplyraEditorIcons.ArrowDown,
-                    contentDescription = stringResource(R.string.editor_sandbox_history_next),
-                    tint = termMuted,
-                    onClick = onHistoryNext,
-                )
-            }
-            Box(
-                modifier = Modifier
-                    .size(26.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(if (canSend) termPrompt.copy(alpha = 0.18f) else Color.Transparent)
-                    .clickable(enabled = canSend, onClick = onSendEval),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = MiuixIcons.Play,
-                    contentDescription = stringResource(R.string.editor_sandbox_eval_send),
-                    modifier = Modifier.size(14.dp),
-                    tint = if (canSend) termPrompt else termMuted.copy(alpha = 0.45f),
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun SandboxToolbarIconButton(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    contentDescription: String,
-    tint: Color,
-    enabled: Boolean = true,
-    onClick: () -> Unit,
-) {
-    Box(
-        modifier = Modifier
-            .size(26.dp)
-            .clip(RoundedCornerShape(6.dp))
-            .clickable(enabled = enabled, onClick = onClick),
-        contentAlignment = Alignment.Center,
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = contentDescription,
-            modifier = Modifier.size(15.dp),
-            tint = if (enabled) tint else tint.copy(alpha = 0.35f),
-        )
-    }
-}
-
-@Composable
-private fun SandboxConsoleLineRow(
-    line: SandboxLogLine,
-    termFg: Color,
-    termMuted: Color,
-    termPrompt: Color,
-    termInfo: Color,
-    termWarn: Color,
-    termError: Color,
-) {
-    val lineText = when (line.tag) {
-        ">" -> buildAnnotatedString {
-            withStyle(SpanStyle(color = termPrompt, fontWeight = FontWeight.Bold)) {
-                append("> ")
-            }
-            withStyle(SpanStyle(color = termFg)) {
-                append(line.msg)
-            }
-        }
-        "=" -> buildAnnotatedString {
-            withStyle(SpanStyle(color = termInfo, fontWeight = FontWeight.Bold)) {
-                append("← ")
-            }
-            withStyle(SpanStyle(color = termFg)) {
-                append(line.msg)
-            }
-        }
-        else -> {
-            val lvlColor = when (line.level) {
-                "E" -> termError
-                "W" -> termWarn
-                "I" -> termInfo
-                else -> termMuted
-            }
-            val msgColor = when (line.level) {
-                "E" -> termError
-                "W" -> termWarn
-                "D" -> termMuted
-                else -> termFg
-            }
-            buildAnnotatedString {
-                withStyle(SpanStyle(color = lvlColor, fontWeight = FontWeight.SemiBold)) {
-                    append(line.level)
-                }
-                if (line.tag.isNotBlank()) {
-                    withStyle(SpanStyle(color = termMuted)) {
-                        append("/")
-                        append(line.tag)
-                    }
-                }
-                withStyle(SpanStyle(color = termMuted)) {
-                    append("  ")
-                }
-                withStyle(SpanStyle(color = msgColor)) {
-                    append(line.msg)
-                }
-            }
-        }
-    }
-    Text(
-        text = lineText,
-        fontSize = 11.5.sp,
-        lineHeight = 16.sp,
-        fontFamily = FontFamily.Monospace,
-        modifier = Modifier.fillMaxWidth(),
-    )
 }
 
 @Composable

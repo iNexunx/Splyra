@@ -7,6 +7,7 @@ import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
@@ -35,12 +36,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.GraphicsLayerScope
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.isSpecified
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.disabled
@@ -61,6 +64,7 @@ import com.kyant.backdrop.effects.vibrancy
 import com.kyant.backdrop.highlight.Highlight
 import com.kyant.backdrop.isRuntimeShaderSupported
 import com.kyant.shapes.Capsule
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -214,6 +218,7 @@ fun LiquidIconButton(
     visibleAlpha: Float = 1f,
     pressSlideMenuState: GlassMenuState? = null,
     onPressOpenMenu: (() -> Unit)? = null,
+    onLongClick: (() -> Unit)? = null,
     content: @Composable BoxScope.() -> Unit,
 ) {
     val effectiveAlpha = if (hidden) 0f else visibleAlpha.coerceIn(0f, 1f)
@@ -231,6 +236,7 @@ fun LiquidIconButton(
             visibleAlpha = effectiveAlpha,
             pressSlideMenuState = pressSlideMenuState,
             onPressOpenMenu = onPressOpenMenu,
+            onLongClick = onLongClick,
             content = content,
         )
         return
@@ -368,14 +374,25 @@ fun LiquidIconButton(
                 }
             }
     } else {
-        Modifier
-            .clickable(
+        val clickModifier = if (onLongClick != null) {
+            Modifier.combinedClickable(
+                enabled = enabled && effectiveAlpha > 0.01f,
+                interactionSource = null,
+                indication = if (activeGesture) null else LocalIndication.current,
+                role = Role.Button,
+                onClick = onClick,
+                onLongClick = onLongClick,
+            )
+        } else {
+            Modifier.clickable(
                 enabled = enabled && effectiveAlpha > 0.01f,
                 interactionSource = null,
                 indication = if (activeGesture) null else LocalIndication.current,
                 role = Role.Button,
                 onClick = onClick,
             )
+        }
+        clickModifier
             .then(
                 if (activeGesture && effectiveAlpha > 0.01f) {
                     Modifier
@@ -414,12 +431,15 @@ private fun GroupedLiquidIconButton(
     visibleAlpha: Float,
     pressSlideMenuState: GlassMenuState?,
     onPressOpenMenu: (() -> Unit)?,
+    onLongClick: (() -> Unit)?,
     content: @Composable BoxScope.() -> Unit,
 ) {
     val density = LocalDensity.current
+    val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val viewConfig = LocalViewConfiguration.current
     val currentOnClick by rememberUpdatedState(onClick)
+    val currentOnLongClick by rememberUpdatedState(onLongClick)
     val currentMenuState by rememberUpdatedState(pressSlideMenuState)
     val currentOnPressOpenMenu by rememberUpdatedState(onPressOpenMenu)
     val slot = remember { LiquidButtonSlot() }
@@ -484,16 +504,34 @@ private fun GroupedLiquidIconButton(
                     slot.startFlex(scope)
                     var moved = false
                     var clicked = false
+                    var longPressed = false
                     var finishedSlide = false
+                    val downTimeMs = down.uptimeMillis
                     try {
                         while (true) {
-                            val e = awaitPointerEvent(PointerEventPass.Main)
+                            val longCb = if (!isPressSlide && !longPressed && !moved) currentOnLongClick else null
+                            val e = if (longCb != null) {
+                                val elapsed = android.os.SystemClock.uptimeMillis() - downTimeMs
+                                val remaining = (viewConfig.longPressTimeoutMillis - elapsed).coerceAtLeast(1L)
+                                val timed = withTimeoutOrNull(remaining) {
+                                    awaitPointerEvent(PointerEventPass.Main)
+                                }
+                                if (timed == null) {
+                                    longPressed = true
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    longCb()
+                                    continue
+                                }
+                                timed
+                            } else {
+                                awaitPointerEvent(PointerEventPass.Main)
+                            }
                             val c = e.changes.firstOrNull { it.id == down.id } ?: break
                             slot.finger = c.position
+                            if ((c.position - down.position).getDistance() > touchSlop) {
+                                moved = true
+                            }
                             if (isPressSlide) {
-                                if ((c.position - down.position).getDistance() > touchSlop) {
-                                    moved = true
-                                }
                                 val winPos = slot.coords?.localToWindow(c.position) ?: c.position
                                 menuState.updateExternalDrag(winPos)
                             }
@@ -504,7 +542,7 @@ private fun GroupedLiquidIconButton(
                                         moved = moved,
                                         wasOpenBeforeDown = wasOpenBeforeDown,
                                     )
-                                } else {
+                                } else if (!longPressed) {
                                     val p = c.position
                                     clicked = p.x > -cancelSlop &&
                                         p.y > -cancelSlop &&

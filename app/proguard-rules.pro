@@ -52,3 +52,9 @@
     public static java.lang.String nativeBridgeReadProcMaps(int);
     public static int[] nativeBridgeListTids(int);
 }
+-keep class com.kulipai.splyra.runtime.PluginHelperManager {
+    public static java.lang.String nativeBridgeStartHelper(java.lang.String, java.lang.String, java.lang.String);
+    public static java.lang.String nativeBridgeStopHelper(java.lang.String, java.lang.String);
+    public static java.lang.String nativeBridgeListHelpers();
+    public static java.lang.String nativeBridgeExecHelper(java.lang.String, java.lang.String, java.lang.String, int);
+}
