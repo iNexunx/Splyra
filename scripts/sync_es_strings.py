@@ -3,18 +3,23 @@
 
 Idempotent helper used locally and by .github/workflows/sync-upstream.yml after
 merging upstream changes:
-  1. Preserves existing Spanish translations and fills newly added upstream keys
-     from the English base strings, in base order (dropping removed keys).
+  1. Preserves existing Spanish translations and auto-translates newly added
+     upstream keys to neutral Spanish (fallback: English) in base order.
   2. Guarantees every Spanish string has the exact same placeholders as base so
      Android lint (StringFormatMatches) never fails a release build.
   3. Ensures lang_es exists in values/, values-zh/, values-es/.
   4. Ensures `es` is listed in res/xml/locales_config.xml.
   5. Ensures AppLanguage.ES is present in SplyraSettings.kt.
+
+Auto-translation uses deep-translator when available; if unavailable or any
+translation fails placeholder validation, the script falls back to English so
+the workflow/build never breaks.
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import sys
 import xml.etree.ElementTree as ET
@@ -111,12 +116,102 @@ def ensure_lang_es_in_xml(path: Path, check: bool, changes: list[str]) -> None:
     write_if_changed(path, new_text, check, changes)
 
 
+def protect_placeholders(text: str) -> tuple[str, list[str]]:
+    tokens: list[str] = []
+
+    def repl(m: re.Match[str]) -> str:
+        token = m.group(0)
+        if token == "%%":
+            return token
+        tokens.append(token)
+        return f"[[PH{len(tokens)-1}]]"
+
+    return PLACEHOLDER_RE.sub(repl, text), tokens
+
+
+def restore_placeholders(text: str, tokens: list[str]) -> str:
+    out = text
+    for i, tok in enumerate(tokens):
+        out = out.replace(f"[[PH{i}]]", tok)
+        out = out.replace(f"[[PH {i}]]", tok)
+        out = out.replace(f"[[ PH{i} ]]", tok)
+        out = out.replace(f"[PH{i}]", tok)
+    return out
+
+
+def auto_translate_map(texts: dict[str, str]) -> dict[str, str]:
+    """Translate missing English strings to neutral Spanish.
+
+    Returns only entries that translated successfully and preserve placeholders.
+    On any failure (missing dependency/network), returns an empty/partial map so
+    callers can safely fall back to English.
+    """
+    if not texts:
+        return {}
+    if os.environ.get("SPLYRA_NO_AUTO_TRANSLATE") == "1":
+        return {}
+    try:
+        from deep_translator import GoogleTranslator  # type: ignore
+    except Exception:
+        return {}
+
+    try:
+        translator = GoogleTranslator(source="en", target="es")
+    except Exception:
+        return {}
+
+    out: dict[str, str] = {}
+    keys = list(texts.keys())
+    # small batches to avoid request limits
+    batch_size = 25
+    for start in range(0, len(keys), batch_size):
+        batch_keys = keys[start:start + batch_size]
+        protected: list[str] = []
+        token_lists: list[list[str]] = []
+        for k in batch_keys:
+            p, toks = protect_placeholders(texts[k])
+            protected.append(p)
+            token_lists.append(toks)
+        translated_batch: list[str] | None = None
+        try:
+            # translate_batch exists in deep-translator >=1.11
+            translated_batch = translator.translate_batch(protected)
+        except Exception:
+            translated_batch = None
+        if translated_batch is None or len(translated_batch) != len(protected):
+            # fallback to one-by-one
+            translated_batch = []
+            ok = True
+            for item in protected:
+                try:
+                    translated_batch.append(translator.translate(item))
+                except Exception:
+                    ok = False
+                    break
+            if not ok or len(translated_batch) != len(protected):
+                continue
+        for k, src, tr_text, toks in zip(batch_keys, [texts[k] for k in batch_keys], translated_batch, token_lists):
+            if not isinstance(tr_text, str) or not tr_text.strip():
+                continue
+            restored = restore_placeholders(tr_text, toks)
+            # Never accept a translation that breaks placeholders.
+            if placeholders(restored) != placeholders(src):
+                continue
+            out[k] = restored
+    return out
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--check",
         action="store_true",
         help="Do not modify files; exit 1 if any file is out of sync.",
+    )
+    parser.add_argument(
+        "--no-translate",
+        action="store_true",
+        help="Do not auto-translate missing strings; use English fallback.",
     )
     args = parser.parse_args()
     changes: list[str] = []
@@ -137,6 +232,30 @@ def main() -> int:
     out_lines: list[str] = []
     used: set[str] = set()
     fallback_keys: list[str] = []
+    needs_translation: dict[str, str] = {}
+
+    for line in base_text.splitlines(keepends=True):
+        raw_line = line.rstrip("\r\n")
+        m = STRING_LINE_RE.match(raw_line)
+        if not m:
+            continue
+        key = m.group(2)
+        base_val = base_strings[key]
+        if key in FIXED_ES_VALUES:
+            continue
+        if key in existing_es:
+            cand = existing_es[key]
+            if placeholders(cand) == placeholders(base_val):
+                continue
+            fallback_keys.append(key)
+        else:
+            fallback_keys.append(key)
+        needs_translation[key] = base_val
+
+    translated: dict[str, str] = {}
+    # --check reports drift without mutating files; avoid network/translation side effects.
+    if needs_translation and not args.no_translate and not args.check:
+        translated = auto_translate_map(needs_translation)
 
     for line in base_text.splitlines(keepends=True):
         raw_line = line.rstrip("\r\n")
@@ -147,16 +266,12 @@ def main() -> int:
             base_val = base_strings[key]
             if key in FIXED_ES_VALUES:
                 es_val = FIXED_ES_VALUES[key]
-            elif key in existing_es:
-                cand = existing_es[key]
-                if placeholders(cand) == placeholders(base_val):
-                    es_val = cand
-                else:
-                    es_val = base_val
-                    fallback_keys.append(key)
+            elif key in existing_es and placeholders(existing_es[key]) == placeholders(base_val):
+                es_val = existing_es[key]
+            elif key in translated and placeholders(translated[key]) == placeholders(base_val):
+                es_val = translated[key]
             else:
                 es_val = base_val
-                fallback_keys.append(key)
             out_lines.append(f'{indent}<string name="{key}">{encode_android_text(es_val)}</string>\n')
             used.add(key)
         else:
@@ -221,11 +336,16 @@ def main() -> int:
         mode = "Out of sync" if args.check else "Updated"
         print(f"{mode} files ({len(changes)}): {', '.join(changes)}")
         if fallback_keys:
-            print(
-                f"Spanish strings filled from English for {len(fallback_keys)} new/unmatched keys: "
-                + ", ".join(fallback_keys[:20])
-                + (" ..." if len(fallback_keys) > 20 else "")
-            )
+            auto = [k for k in fallback_keys if k in translated]
+            still = [k for k in fallback_keys if k not in translated]
+            if auto:
+                print(f"Auto-translated to Spanish: {len(auto)} key(s)")
+            if still:
+                print(
+                    f"Spanish strings filled from English for {len(still)} new/unmatched keys: "
+                    + ", ".join(still[:20])
+                    + (" ..." if len(still) > 20 else "")
+                )
         return 1 if args.check else 0
 
     print("Spanish strings and language wiring are fully in sync.")

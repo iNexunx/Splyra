@@ -69,6 +69,7 @@ jobs:
           fi
 
           # Keep Spanish strings complete and language wiring intact after merge.
+          python3 -m pip install --disable-pip-version-check --quiet deep-translator || true
           python3 scripts/sync_es_strings.py
 
           git add app/src/main/res app/src/main/java/com/kulipai/splyra/settings/SplyraSettings.kt scripts/sync_es_strings.py

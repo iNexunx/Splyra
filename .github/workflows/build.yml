@@ -34,7 +34,9 @@ jobs:
           version: "0.17.1"
 
       - name: Ensure Spanish locale and strings are complete
-        run: python3 scripts/sync_es_strings.py
+        run: |
+          python3 -m pip install --disable-pip-version-check --quiet deep-translator || true
+          python3 scripts/sync_es_strings.py
 
       - name: Install Android NDK & Build-Tools
         run: |
