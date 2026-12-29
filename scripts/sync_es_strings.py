@@ -49,6 +49,8 @@ FIXED_ES_VALUES = {
     "lang_zh_cn": "简体中文",
     "lang_en": "English",
     "lang_es": "Español",
+    # Command/technical hints: keep literal.
+    "about_terminal_hint": "help() / 1 + 1",
 }
 
 # Values that are intentionally identical in Spanish (technical names/codes).
@@ -64,7 +66,27 @@ KEEP_SAME_VALUES = {
     "ID",
     "URL",
     "API",
+    "Auto",
+    "lua…",
 }
+
+
+def is_translation_invariant(text: str) -> bool:
+    """True when text has no meaningful translatable content (only placeholders/symbols/codes)."""
+    # Command/code-like hints should not be machine-translated.
+    if re.search(r"\b[A-Za-z_]+\(\)", text):
+        return True
+    # Remove Android format placeholders and common escapes.
+    stripped = PLACEHOLDER_RE.sub("", text)
+    stripped = stripped.replace("\\n", " ").replace("\\t", " ").replace("\\'", "'").replace('\"', '"')
+    # Keep only letters/spaces for word detection.
+    words = re.findall(r"[A-Za-zÀ-ÿ]{2,}", stripped)
+    if not words:
+        return True
+    # Single short/common tokens that are typically identical in ES.
+    same_words = {"auto", "local", "error", "ok", "id", "url", "api", "saf", "dexkit", "il2cpp", "sandbox", "lua", "commits", "commit"}
+    norm = [w.lower() for w in words]
+    return all(w in same_words for w in norm)
 
 
 def decode_android_text(raw: str) -> str:
@@ -154,6 +176,26 @@ def restore_placeholders(text: str, tokens: list[str]) -> str:
     return out
 
 
+def _translate_google_gtx(text: str) -> str | None:
+    """Best-effort translation via Google's public gtx endpoint (stdlib only)."""
+    try:
+        import json
+        import urllib.parse
+        import urllib.request
+
+        url = "https://translate.googleapis.com/translate_a/single?" + urllib.parse.urlencode(
+            {"client": "gtx", "sl": "en", "tl": "es", "dt": "t", "q": text}
+        )
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        parts = data[0] if isinstance(data, list) and data else []
+        out = "".join(p[0] for p in parts if isinstance(p, list) and p and isinstance(p[0], str))
+        return out or None
+    except Exception:
+        return None
+
+
 def auto_translate_map(texts: dict[str, str]) -> dict[str, str]:
     """Translate missing English strings to neutral Spanish.
 
@@ -165,47 +207,63 @@ def auto_translate_map(texts: dict[str, str]) -> dict[str, str]:
         return {}
     if os.environ.get("SPLYRA_NO_AUTO_TRANSLATE") == "1":
         return {}
-    try:
-        from deep_translator import GoogleTranslator  # type: ignore
-    except Exception:
-        return {}
-
-    try:
-        translator = GoogleTranslator(source="en", target="es")
-    except Exception:
-        return {}
 
     out: dict[str, str] = {}
     keys = list(texts.keys())
-    # small batches to avoid request limits
+
+    # Preferred backend: deep-translator (if installed).
+    translator = None
+    try:
+        from deep_translator import GoogleTranslator  # type: ignore
+
+        translator = GoogleTranslator(source="en", target="es")
+    except Exception:
+        translator = None
+
     batch_size = 25
     for start in range(0, len(keys), batch_size):
-        batch_keys = keys[start:start + batch_size]
+        batch_keys = keys[start : start + batch_size]
         protected: list[str] = []
         token_lists: list[list[str]] = []
         for k in batch_keys:
-            p, toks = protect_placeholders(texts[k])
-            protected.append(p)
+            ptxt, toks = protect_placeholders(texts[k])
+            protected.append(ptxt)
             token_lists.append(toks)
+
         translated_batch: list[str] | None = None
-        try:
-            # translate_batch exists in deep-translator >=1.11
-            translated_batch = translator.translate_batch(protected)
-        except Exception:
-            translated_batch = None
-        if translated_batch is None or len(translated_batch) != len(protected):
-            # fallback to one-by-one
+        if translator is not None:
+            try:
+                translated_batch = translator.translate_batch(protected)
+            except Exception:
+                translated_batch = None
+            if translated_batch is None or len(translated_batch) != len(protected):
+                translated_batch = []
+                ok = True
+                for item in protected:
+                    try:
+                        translated_batch.append(translator.translate(item))
+                    except Exception:
+                        ok = False
+                        break
+                if not ok or len(translated_batch) != len(protected):
+                    translated_batch = None
+
+        # Fallback backend: stdlib gtx endpoint (no dependency).
+        if translated_batch is None:
             translated_batch = []
-            ok = True
             for item in protected:
-                try:
-                    translated_batch.append(translator.translate(item))
-                except Exception:
-                    ok = False
+                tr = _translate_google_gtx(item)
+                if tr is None:
+                    translated_batch = None
                     break
-            if not ok or len(translated_batch) != len(protected):
-                continue
-        for k, src, tr_text, toks in zip(batch_keys, [texts[k] for k in batch_keys], translated_batch, token_lists):
+                translated_batch.append(tr)
+
+        if translated_batch is None:
+            continue
+
+        for k, src, tr_text, toks in zip(
+            batch_keys, [texts[k] for k in batch_keys], translated_batch, token_lists
+        ):
             if not isinstance(tr_text, str) or not tr_text.strip():
                 continue
             restored = restore_placeholders(tr_text, toks)
@@ -262,21 +320,31 @@ def main() -> int:
             cand = existing_es[key]
             if placeholders(cand) != placeholders(base_val):
                 fallback_keys.append(key)
-                needs_translation[key] = base_val
+                if not is_translation_invariant(base_val):
+                    needs_translation[key] = base_val
                 continue
             # Keep existing Spanish translation, but if it is still identical to
             # English (likely an old fallback), try auto-translation.
-            if cand == base_val and base_val not in KEEP_SAME_VALUES and re.search(r"[A-Za-z]", base_val):
+            if (
+                cand == base_val
+                and base_val not in KEEP_SAME_VALUES
+                and not is_translation_invariant(base_val)
+                and re.search(r"[A-Za-z]", base_val)
+            ):
                 fallback_keys.append(key)
                 needs_translation[key] = base_val
             continue
         fallback_keys.append(key)
-        needs_translation[key] = base_val
+        if not is_translation_invariant(base_val):
+            needs_translation[key] = base_val
 
     translated: dict[str, str] = {}
     # --check reports drift without mutating files; avoid network/translation side effects.
     if needs_translation and not args.no_translate and not args.check:
         translated = auto_translate_map(needs_translation)
+    elif needs_translation and not args.no_translate and args.check:
+        # Report as out of sync: these keys can be auto-translated by a real run.
+        changes.append(f"{ES_XML.relative_to(ROOT)} (pending auto-translation for {len(needs_translation)} key(s))")
 
     for line in base_text.splitlines(keepends=True):
         raw_line = line.rstrip("\r\n")
